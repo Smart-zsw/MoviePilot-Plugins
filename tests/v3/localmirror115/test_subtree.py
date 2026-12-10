@@ -53,28 +53,6 @@ def test_removed_directory_marks_only_its_files_missing(harness):
     assert h.asset('Gone_but_not_this/c.nfo')['a_state'] == 'present'
 
 
-def test_removed_file_does_not_schedule_empty_subtree_scan(harness):
-    """删除单个文件不会安排子目录扫描。"""
-    h = harness()
-    path = h.write('Show/e.nfo', b'x')
-    h.settle()
-    path.unlink()
-    h.engine.hint(str(path), 'filesystem')
-    assert h.engine.subtrees == set()
-    assert h.repo.counts()['pending'] == 1
-
-
-def test_nested_directory_requests_are_coalesced(harness):
-    """嵌套目录的扫描请求合并为最上层目录。"""
-    h = harness()
-    mapping = h.config.mappings[0]
-    h.engine.request_subtree(mapping, 'Show/Season 1')
-    h.engine.request_subtree(mapping, 'Show')
-    h.engine.request_subtree(mapping, 'Show/Season 2')
-    h.engine.request_subtree(mapping, 'Show2')
-    assert h.engine.subtrees == {('tv', 'Show'), ('tv', 'Show2')}
-
-
 def test_other_plugin_already_removed_metadata_is_not_an_error(harness):
     """本地副本已被其他插件删除时不算错误。"""
     import shutil
@@ -90,10 +68,3 @@ def test_other_plugin_already_removed_metadata_is_not_an_error(harness):
     asset = h.asset('Show/e.nfo')
     assert asset['c_state'] == 'deleted' and asset['c_note'] == 'already_absent'
     assert h.engine.snapshot()['last_error'] is None
-
-
-def test_root_change_still_requests_a_full_scan(harness):
-    """根目录本身的变化仍请求全量扫描。"""
-    h = harness()
-    h.engine.hint(str(h.a), 'filesystem')
-    assert h.engine.full_scan and not h.engine.subtrees

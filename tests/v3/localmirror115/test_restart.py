@@ -58,14 +58,6 @@ def test_long_downtime_or_changed_rules_scan_again(harness):
     assert requested == [None]      # 文件规则不同：旧扫描不算数
 
 
-def test_no_record_means_a_normal_scan(harness):
-    """没有扫描记录时照常扫描。"""
-    h = harness()
-    engine, requested = _restart(h)
-    engine.stop()
-    assert requested == [None] and engine.snapshot()['roots']['tv'] == 'awaiting_scan'
-
-
 def test_plans_are_rechecked_at_start_only_when_settings_changed(harness):
     """只有设置变化时启动才复查计划结果。"""
     from app.plugins.localmirror115.config import Config

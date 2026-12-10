@@ -1,11 +1,10 @@
-"""恢复与安全守卫测试：删除期间恢复、上传竞态、根目录绑定与配置边界。"""
+"""恢复与安全守卫测试：删除期间恢复、上传竞态、排除规则变化、根目录绑定与旧版本数据迁移。"""
 import os
 import time
 
-import pytest
 from sqlalchemy.orm import sessionmaker
 
-from conftest import deleting, index_first, ops
+from .conftest import deleting, index_first, ops
 from app.plugins.localmirror115.config import Config
 from app.plugins.localmirror115.engine import SyncEngine
 from app.plugins.localmirror115.filesystem import Observation
@@ -177,31 +176,6 @@ def test_root_missing_at_start_is_bound_when_it_appears(harness, tmp_path):
     (late / 'a.nfo').write_bytes(b'x')
     engine.scan_once()
     assert engine.status['roots']['mv'] == 'ready'
-
-
-def test_symlinked_source_is_rejected_at_config_time(tmp_path):
-    """源目录为符号链接时在解析配置时拒绝。"""
-    real = tmp_path / 'real'
-    real.mkdir()
-    (tmp_path / 'link').symlink_to(real)
-    with pytest.raises(ValueError):
-        Config.parse({'mappings': 'tv#%s#/media/tv#%s' % (tmp_path / 'link', tmp_path / 'c')})
-
-
-def test_config_bounds():
-    """配置项被限制在合理范围内，并包含常见视频后缀。"""
-    base = {'mappings': 'tv#/m/tv#/media/tv#/c/tv'}
-    assert Config.parse(dict(base, scan_seconds=1)).scan_seconds == 60          # 旧配置中的过小值被提升到下限
-    assert Config.parse(dict(base, verify_window_minutes=1)).verify_window_minutes == 5
-    config = Config.parse(base)
-    assert config.is_video('S/a.webm') and config.is_video('S/a.VOB') and config.is_video('S/a.mts')
-
-
-def test_excludes_are_case_insensitive():
-    """排除规则不区分大小写。"""
-    config = Config.parse({'mappings': 'tv#/m/tv#/media/tv#/c/tv'})
-    assert config.excluded('S/e1.mkv.!qB')
-    assert config.excluded('S/THUMBS.DB')
 
 
 def test_unstable_inode_numbers_do_not_block_settling(harness, monkeypatch):

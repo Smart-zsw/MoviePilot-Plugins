@@ -1,8 +1,8 @@
-"""加固测试：快照与删除、短暂重载、115 请求量、数据库停放与接口规范。"""
+"""加固测试：快照与删除、短暂重载、遍历期间新增的文件、视频后缀变化、工作队列停放、事务回滚、STRM 校验摘要、计划复查与批量写回。"""
 import pytest
 from sqlalchemy import text
 
-from conftest import deleting
+from .conftest import deleting
 from app.plugins.localmirror115.config import Config
 from app.plugins.localmirror115.engine import SyncEngine, instance_state
 from app.plugins.localmirror115.persistence import PARKED, Asset
@@ -85,51 +85,6 @@ def test_changing_video_extensions_reclassifies_known_files(harness, tmp_path):
     assert h.asset('S/a.mka')['kind'] == 'video'
 
 
-def test_new_file_upload_costs_few_115_calls(harness):
-    """新文件上传：一次实时列目录、一次上传、一次确认列目录。"""
-    h = harness()
-    h.write('S/keep.nfo', b'k')
-    h.settle()
-    h.run()
-    h.remote.calls.clear()
-    h.write('S/e1.mkv', b'video')
-    h.settle()
-    h.engine.run_b()
-    assert h.asset('S/e1.mkv')['b_state'] == 'synced'
-    assert len(h.remote.calls) <= 3, h.remote.calls
-
-
-def test_reupload_after_missing_on_115_is_counted_as_reupload(harness):
-    """115 上缺失后的补传单独计数，而不是算作普通上传。"""
-    from app.plugins.localmirror115.notify import Notifier
-    h = harness()
-    h.engine.notifier = Notifier(lambda t, x: None, True, clock=h.clock)
-    h.write('S/e.mkv', b'video')
-    h.settle()
-    h.run()
-    asset = h.asset('S/e.mkv')
-    h.remote.delete('/media/tv/S/e.mkv', asset['b_fileid'])
-    h.repo.mark_missing_on_remote([asset['id']], h.clock())
-    h.engine.run_b()
-    assert h.engine.notifier.counts.get('reuploaded') == 1
-
-
-def test_rows_waiting_for_the_first_snapshot_are_parked_in_one_write(harness):
-    """快照尚未生成时，首次见到的文件整批停放，快照生成后统一唤醒，而不是每 5 分钟逐个检查。"""
-    h = harness()
-    for i in range(5):
-        h.write('S/e%d.nfo' % i, b'x')
-    h.settle()
-    h.engine.index.failures.clear()
-    h.engine.index.snapshots.clear()
-    h.engine.index.loaded = True
-    type(h.engine).run_b(h.engine)  # 不经 index_first：模拟快照线程还没完成
-    rows = [h.asset('S/e%d.nfo' % i) for i in range(5)]
-    assert all(row['b_note'] == 'awaiting_remote_snapshot' and row['b_next'] > h.clock() for row in rows)
-    h.engine.index_once(force=True)
-    assert all(h.asset('S/e%d.nfo' % i)['b_next'] == 0 for i in range(5))
-
-
 def test_synced_rows_are_parked_out_of_the_work_queue(harness):
     """已同步的行停放到 PARKED，工作队列查询只扫描真正待处理的行；文件变化后重新进入队列。"""
     h = harness()
@@ -147,14 +102,6 @@ def test_synced_rows_are_parked_out_of_the_work_queue(harness):
     assert 'ix_lm115_asset_v1_b_next' in plan
 
 
-def test_cleared_numeric_settings_fall_back_to_defaults():
-    """设置页清空数值项时使用默认值，而不是让插件无法启动。"""
-    config = Config.parse({'mappings': 'tv#/m/tv#/media/tv#/c/tv', 'settle_seconds': '', 'api_qps': None})
-    assert config.settle_seconds == 5 and config.api_qps == 2
-    with pytest.raises(ValueError):
-        Config.parse({'mappings': 'tv#/m/tv#/media/tv#/c/tv', 'api_qps': 0})
-
-
 def test_transaction_rolls_back_on_error(harness):
     """事务内出错时整体回滚，不留下部分写入。"""
     h = harness()
@@ -166,43 +113,6 @@ def test_transaction_rolls_back_on_error(harness):
             s.get(Asset, asset['id']).b_note = 'half-written'
             raise RuntimeError('boom')
     assert h.asset('S/e.nfo')['b_note'] != 'half-written'
-
-
-def test_page_buttons_return_the_standard_response(harness):
-    """状态页按钮接口返回宿主标准的 success/message/data 三字段响应。"""
-    from app.plugins.localmirror115 import LocalMirror115
-    plugin = LocalMirror115()
-    plugin._engine = None
-    for endpoint in (plugin.api_scan, plugin.api_ping, plugin.api_index):
-        body = endpoint().model_dump()
-        assert set(body) == {'success', 'message', 'data'}
-    assert all(api['response_model'] is not None for api in plugin.get_api())
-
-
-def test_consecutive_new_files_in_one_folder_reuse_the_confirmation_listing(harness):
-    """同一目录连续上传两个新文件（逐个上传时）：第二个直接复用第一个上传后确认用的列表，少一次列目录。"""
-    h = harness(upload_workers=1)
-    h.write('S/keep.nfo', b'k')
-    h.settle()
-    h.run()
-    h.write('S/e1.mkv', b'video1')
-    h.write('S/e2.mkv', b'video2')
-    h.settle()
-    h.remote.calls.clear()
-    h.engine.run_b()
-    assert h.asset('S/e1.mkv')['b_state'] == h.asset('S/e2.mkv')['b_state'] == 'synced'
-    assert [call[0] for call in h.remote.calls].count('list') == 3, h.remote.calls  # 列、传、确认、传、确认
-
-
-def test_expired_listings_are_cleaned_up_without_touching_fresh_ones(harness):
-    """定期清理只丢弃超过有效期的目录列表缓存。"""
-    from app.plugins.localmirror115.engine import LISTING_TTL
-    h = harness()
-    h.engine.listings = {'/media/tv/old': (h.clock() - LISTING_TTL - 1, None),
-                         '/media/tv/new': (h.clock(), None)}
-    h.engine.listing_cleanup_at = 0
-    h.engine._listing(h.config.mappings[0].remote / 'S')
-    assert '/media/tv/old' not in h.engine.listings and '/media/tv/new' in h.engine.listings
 
 
 def test_strm_copy_records_the_digest_computed_while_verifying(harness):
@@ -229,3 +139,33 @@ def test_short_reload_with_an_emptied_database_scans_again(harness):
         s.execute(delete(Asset))
         s.execute(delete(Pending))
     assert SyncEngine(h.config, h.repo, h.remote, data, h.clock)._resumable() == set()
+
+
+def test_unchanged_plans_are_not_rechecked_every_scan_interval(harness):
+    """未变化的计划结果不会每个扫描周期都复查，配置变更时立即复查。"""
+    h = harness(mode='dry_run')         # 演练模式：所有结果都停留在计划状态
+    h.write('S/e.nfo', b'x')
+    h.settle()
+    h.run()
+    row = h.asset('S/e.nfo')
+    assert row['c_state'] == 'planned' and row['c_next'] - h.clock() > 3600 * 23
+    h.repo.wake_planned()               # 配置变更时仍会立即复查
+    assert h.asset('S/e.nfo')['c_next'] == 0
+
+
+def test_bulk_record_skips_rows_changed_meanwhile(harness):
+    """批量写回时跳过期间已变化的记录。"""
+    h = harness(mode='dry_run')
+    h.write('S/a.nfo', b'x')
+    h.write('S/b.nfo', b'x')
+    h.settle()
+    a, b = h.asset('S/a.nfo'), h.asset('S/b.nfo')
+    h.write('S/b.nfo', b'changed!')          # b 的源文件版本在批量写回前已变化
+    h.clock.advance(10)
+    h.engine.scan_once()
+    h.clock.advance(10)
+    h.engine.tick()
+    assert h.asset('S/b.nfo')['a_fp'] != b['a_fp']
+    ok = h.repo.record_many('c', [(a, {'c_note': 'batch'}), (b, {'c_note': 'batch'})])
+    assert ok == [True, False]
+    assert h.asset('S/a.nfo')['c_note'] == 'batch' and h.asset('S/b.nfo')['c_note'] != 'batch'

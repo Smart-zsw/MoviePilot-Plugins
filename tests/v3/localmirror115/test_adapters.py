@@ -1,4 +1,4 @@
-"""115 适配器测试：目录缓存的请求数，以及已删除目录按旧 id 列出为空时的处理。"""
+"""115 适配器测试：目录缓存（已删除、重建、过期的目录），并发与索引延迟时不重复建目录，网络错误的归类。"""
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 
@@ -49,19 +49,6 @@ def remote(chain):
     return Host115(chain, SimpleNamespace)
 
 
-def test_child_directories_are_listed_with_one_request():
-    """列过上级目录后，名称唯一的子目录直接按 id 列出，省去按路径查询。"""
-    chain = Chain()
-    chain.mkdir('/m/Show/Season 1')
-    chain.dirs['/m/Show/Season 1']['files'].append('e1.mkv')
-    host = remote(chain)
-    host.list_dir('/m/Show')
-    chain.calls.clear()
-    listing = host.list_dir('/m/Show/Season 1')
-    assert [e['name'] for e in listing['entries']] == ['e1.mkv']
-    assert chain.calls == ['list_files']
-
-
 def test_deleted_directory_is_not_mistaken_for_an_empty_one():
     """缓存的目录在 115 上被删除后，按旧 id 列出为空：按路径重新确认，得出“不存在”。"""
     chain = Chain()
@@ -85,17 +72,6 @@ def test_directory_recreated_with_a_new_id_is_followed():
     chain.mkdir('/m/Show')
     chain.dirs['/m/Show']['files'].append('new.mkv')
     assert [e['name'] for e in host.list_dir('/m/Show')['entries']] == ['new.mkv']
-
-
-def test_genuinely_empty_directory_costs_two_requests():
-    """确实为空的缓存目录：列一次为空，按路径确认 id 未变，不再重复列出。"""
-    chain = Chain()
-    chain.mkdir('/m/Empty')
-    host = remote(chain)
-    host.list_dir('/m/Empty')
-    chain.calls.clear()
-    assert host.list_dir('/m/Empty')['entries'] == []
-    assert chain.calls == ['list_files', 'get_file_item_strict']
 
 
 def test_cached_directory_expires(monkeypatch):

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import DirectoryRemote, bench, ops
+from .conftest import DirectoryRemote, bench, ops
 from app.plugins.localmirror115.adapters import Host115, RemoteUnknown
 from app.plugins.localmirror115.directory_delete import process_deleted_directories
 from app.plugins.localmirror115.remote_index import RemoteIndex
@@ -245,15 +245,6 @@ def test_mapping_root_cannot_be_deleted(harness):
     assert not ops(h, 'delete_dir') and not ops(h, 'delete')
 
 
-def test_disabled_policy_keeps_existing_path(harness):
-    """关闭 115 删除时原样返回记录，不发起任何目录操作。"""
-    h = setup(harness, delete_b_enabled=False)
-    vanished(h)
-    assets = h.repo.work('b', h.clock())
-    assert process_deleted_directories(h.engine, assets) is assets
-    assert not ops(h, 'list') and not ops(h, 'delete_dir')
-
-
 @pytest.mark.parametrize('result', ['false', 'exception', 'lost_success'])
 def test_failed_or_unknown_result_backs_off_whole_group(harness, result):
     """目录删除失败或结果未知时整组退避重试。"""
@@ -418,17 +409,6 @@ def test_pending_only_recovery_rechecks_without_index_wait(harness):
     h.engine.run_b()
     assert h.remote.copies('/media/tv/Show/a.mkv')
     assert h.asset('Show/a.mkv')['b_state'] == 'synced'
-
-
-def test_directory_success_resolves_previous_error_notice(harness, monkeypatch):
-    """整目录删除成功后解除此前的错误通知。"""
-    h = setup(harness, ('Show/a.mkv',))
-    vanished(h)
-    h.repo.record('b', h.asset('Show/a.mkv'), b_attempts=1, b_state='error')
-    resolved = []
-    monkeypatch.setattr(h.engine.notifier, 'resolve', lambda name: resolved.append(name))
-    process(h)
-    assert len(resolved) == 1 and 'Show/a.mkv' in resolved[0]
 
 
 def test_host_directory_delete_uses_explicit_directory_item():

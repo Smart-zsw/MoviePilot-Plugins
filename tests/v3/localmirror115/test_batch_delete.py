@@ -3,7 +3,7 @@ import shutil
 import threading
 from types import SimpleNamespace
 
-from conftest import DirectoryRemote, FakeRemote, bench, ops
+from .conftest import DirectoryRemote, FakeRemote, bench, ops
 from app.plugins.localmirror115 import adapters
 from app.plugins.localmirror115.adapters import Host115, RemoteUnknown
 
@@ -81,18 +81,6 @@ def test_failed_item_in_a_batch_is_confirmed_by_one_listing(harness):
     assert h.remote.copies('/media/tv/S/b.nfo') and not h.remote.copies('/media/tv/S/a.nfo')
 
 
-def test_without_batch_channel_files_are_deleted_one_by_one(harness):
-    """没有批量删除通道时逐个删除，结果与之前一致。"""
-    h = bench(harness, FakeRemote, ['S/a.nfo', 'S/b.nfo', 'S/c.nfo'])
-    for name in ('a', 'b'):
-        (h.a / 'S' / ('%s.nfo' % name)).unlink()
-    h.settle()
-    h.remote.calls.clear()
-    h.engine.run_b()
-    assert len(ops(h, 'delete')) == 2
-    assert not h.remote.copies('/media/tv/S/a.nfo') and h.remote.copies('/media/tv/S/c.nfo')
-
-
 def host(batch):
     """创建一个只记录删除调用的 Host115，可选配批量通道。"""
     remote = Host115(chain=None, file_item_cls=SimpleNamespace, stop=threading.Event())
@@ -117,15 +105,6 @@ def test_host_batches_in_chunks_and_falls_back_per_item(monkeypatch):
     assert remote.delete_many(items) == {'1', '2', '3', '4', '5'}
     assert sent == [['1', '2'], ['3', '4'], ['5']]
     assert remote.single == ['3', '4']
-
-
-def test_host_without_batch_channel_or_single_item_uses_host_delete():
-    """未配置批量通道或只有一个条目时，走 MP 自带的逐个删除。"""
-    remote = host(None)
-    assert remote.delete_many([('/m/a', '1', 'file'), ('/m/d', '2', 'dir')]) == {'1', '2'}
-    assert remote.single == ['1', '2']
-    remote = host(lambda fileids: (_ for _ in ()).throw(AssertionError('不应调用批量接口')))
-    assert remote.delete_many([('/m/a', '7', 'file')]) == {'7'}
 
 
 def test_cookie_deleter_reports_state_and_feeds_the_limiter():

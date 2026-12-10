@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+from ..._bootstrap import prepare_v3_backend
+
 PLUGINS_DIR = Path(__file__).resolve().parents[3] / 'plugins.v3'
 DataT = TypeVar('DataT')
 
@@ -98,8 +100,7 @@ class Response(BaseModel, Generic[DataT]):
 
 def install_host():
     """优先用官方引导接入真实宿主；没有 MoviePilot 后端时安装替身模块。"""
-    sys.path.insert(0, str(PLUGINS_DIR.parent / 'tests'))
-    if importlib.import_module('_bootstrap').prepare_v3_backend():
+    if prepare_v3_backend():
         return
     try:
         importlib.import_module('app.sdk.plugin')

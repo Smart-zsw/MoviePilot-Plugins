@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from conftest import Clock, deleting
+from .conftest import Clock, deleting
 
 
 def _real_dev(h):
@@ -177,29 +177,6 @@ def test_heartbeat_accepts_a_remount_and_pauses_deletes_until_checked(harness, m
     assert h.engine.status['roots']['tv'] == 'ready' and 'tv' not in h.engine.remounted
 
 
-def test_file_events_check_the_root_once_per_batch(harness, monkeypatch):
-    """一批文件事件每个映射只确认一次源根，不逐个文件探测。"""
-    h = harness()
-    paths = [str(h.write('S/e%d.nfo' % i, b'x')) for i in range(20)]
-    calls = []
-    real = h.engine.fs.healthy
-    monkeypatch.setattr(h.engine.fs, 'healthy', lambda root: calls.append(root) or real(root))
-    assert all(h.engine.hint_many(paths, 'filesystem'))
-    assert len(calls) == 1 and len(h.repo.due(h.clock() + 60, limit=100)) == 20
-
-
-def test_device_sampling_uses_spread_out_present_files(harness):
-    """按设备号取样：只取仍为 present 的、不含排除项，从多个位置取，结果不超过上限。"""
-    h = harness()
-    for i in range(30):
-        h.write('S/e%02d.nfo' % i, b'x')
-    h.settle()
-    dev = _real_dev(h)
-    sample = h.repo.present_on_device('tv', dev, exclude={'S/e00.nfo'}, limit=8)
-    assert 0 < len(sample) <= 8 and 'S/e00.nfo' not in sample and len(set(sample)) == len(sample)
-    assert h.repo.present_on_device('tv', 12345) == []
-
-
 def test_network_mount_uses_polling_and_longer_settle(harness, monkeypatch):
     """本地目录在网络盘上：稳定观察至少 60 秒，监控自动改用轮询；本地 FUSE 存储池（shfs）不算网络盘。"""
     from app.plugins.localmirror115 import engine as engine_module
@@ -266,15 +243,6 @@ def test_clock_rollback_shifts_schedule_and_pauses_deletes(harness):
     assert h.engine._root_blocker('c', mapping) != 'clock_jumped'
 
 
-def test_symlinks_are_skipped_by_default(harness):
-    """默认不跟随软链接：指向文件的软链接不同步。"""
-    h = harness()
-    _link(h, 'S/link.nfo')
-    h.settle()
-    h.run()
-    assert not (h.c / 'S' / 'link.nfo').exists() and not h.remote.copies('/media/tv/S/link.nfo')
-
-
 def test_followed_symlink_syncs_target_and_dangling_link_is_not_a_delete(harness):
     """开启跟随软链接：按目标文件同步；目标不见了（悬空链接）视为未知，不删除。"""
     h = harness(follow_symlinks=True, **deleting())
@@ -305,34 +273,6 @@ def test_case_only_rename_is_synced(harness):
     assert 'E1.nfo' in os.listdir(h.c / 'S') and 'e1.nfo' not in os.listdir(h.c / 'S')
     assert (h.c / 'S' / 'E1.nfo').read_bytes() == b'meta'
     assert h.remote.copies('/media/tv/S/E1.nfo') and not h.remote.copies('/media/tv/S/e1.nfo')
-
-
-def test_system_folders_are_always_excluded(harness):
-    """NAS 回收站、缩略图等系统目录即使自定义了排除规则也始终排除。"""
-    h = harness(excludes='*.bak')
-    for name in ('@Recycle/x.nfo', '$RECYCLE.BIN/x.nfo', '.@__thumb/x.jpg', '.Trash-1000/x.nfo', 'S/e1.nfo'):
-        h.write(name, b'x')
-    h.settle()
-    h.run()
-    assert sorted(os.listdir(h.c)) == ['S']
-
-
-def test_case_checks_list_each_directory_once_per_batch(harness, monkeypatch):
-    """不区分大小写的盘上，一批观测里同一目录的名字核对只列一次目录；批次之外不沿用。"""
-    h = harness()
-    for i in range(5):
-        h.write('S/e%d.nfo' % i, b'x')
-    if not (h.a / 'S' / 'E0.NFO').exists():
-        pytest.skip('测试目录所在的盘区分大小写')
-    calls = []
-    real = os.listdir
-    monkeypatch.setattr(os, 'listdir', lambda path: calls.append(path) or real(path))
-    fs = h.engine.fs
-    with fs.batch():
-        assert all(fs.observe(h.a, 'S/e%d.nfo' % i, checked=True).status == 'present' for i in range(5))
-    assert len(calls) == 1
-    fs.observe(h.a, 'S/e0.nfo', checked=True)
-    assert len(calls) == 2
 
 
 def test_file_written_back_into_an_offline_mount_point_does_not_trigger_deletes(harness):

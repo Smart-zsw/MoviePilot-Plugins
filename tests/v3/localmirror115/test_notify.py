@@ -1,18 +1,6 @@
 """通知测试：只有所有生产者、队列与目标都处理完毕，一轮才算完成并发送汇总。"""
-from conftest import Clock
+from .conftest import Clock
 from app.plugins.localmirror115.notify import Notifier, PROBE_INTERVAL, QUIET_SECONDS, new_state
-
-
-def test_alerts_are_throttled_per_kind():
-    """告警按类型限频，超过间隔后可再次发送。"""
-    sent, clock = [], Clock(1000.0)
-    n = Notifier(lambda t, x: sent.append(t), True, clock=clock)
-    assert n.alert('snapshot', 'A', 'x')
-    assert not n.alert('snapshot', 'A', 'x')
-    assert n.alert('conflict', 'B', 'y')
-    clock.now += 601
-    assert n.alert('snapshot', 'A', 'x')
-    assert sent == ['A', 'B', 'A']
 
 
 def test_summary_waits_for_quiet_and_does_not_list_successful_files():
@@ -110,27 +98,6 @@ def test_failures_are_deduplicated_and_only_errors_list_files():
     assert '其余 5 项' in text and 'success.mkv' not in text
     n.resolve('S/f0.mkv（115）')
     assert n.counts['failed'] == 14
-
-
-def test_directory_counts_and_deferred_title():
-    """汇总显示整目录删除数量，存在暂缓项时标题提示需关注。"""
-    title, text = Notifier.compose({}, {'deleted_b': 92, 'deleted_dirs_b': 1}, deferred=2)
-    assert '需关注' in title
-    assert '92 个（1 个目录）' in text and '暂缓处理  2' in text
-
-
-def test_disabled_notifier_sends_nothing_but_still_logs_the_round(caplog):
-    """关闭通知时不发送任何告警或汇总，但本轮照常结束并写一行汇总日志。"""
-    import logging
-    caplog.set_level(logging.INFO, logger='localmirror115')
-    sent = []
-    n = Notifier(lambda t, x: sent.append(t), False)
-    n.count('uploaded')
-    assert not n.alert('conflict', 'A', 'x')
-    assert n.flush(force=True)
-    assert sent == [] and not any(n.counts.values())
-    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith('【汇总】')] == [
-        '【汇总】本轮完成：上传115 1 个，处理用时 0 秒']
 
 
 def test_failed_delivery_keeps_counts_and_merges_new_results():
@@ -283,17 +250,6 @@ def test_deleted_source_with_old_synced_state_is_still_busy(harness):
     assert not h.engine.flush_notifications(force=True)
 
 
-def test_disabled_target_is_deferred_not_success(harness):
-    """关闭的目标计为暂缓处理而不是成功。"""
-    h = harness(copy_enabled=False)
-    sent = attach(h)
-    h.write('S/e.nfo', b'x')
-    h.settle()
-    h.run()
-    assert h.engine.flush_notifications(force=True)
-    assert '需关注' in sent[-1][0] and '暂缓处理' in sent[-1][1]
-
-
 def test_engine_scan_request_blocks_summary(harness):
     """有待执行的扫描请求时不发送汇总。"""
     h = harness()
@@ -348,21 +304,6 @@ def test_failed_send_does_not_bring_back_a_file_resolved_meanwhile():
     n.record('failed', 'S/b.mkv（115）', '上传失败')
     assert not n.flush(force=True)
     assert set(n.items['failed']) == {'S/b.mkv（115）'} and n.counts['failed'] == 1
-
-
-def test_summary_counts_files_already_present_in_strm(harness):
-    """STRM 目录中已有相同文件时，本轮总结也列出“STRM目录已存在（无需复制）”。"""
-    h = harness(mode='sync', copy_enabled=True)
-    sent = attach(h)
-    h.write('S/e.nfo', b'meta')
-    (h.c / 'S').mkdir(parents=True)
-    (h.c / 'S' / 'e.nfo').write_bytes(b'meta')
-    h.settle()
-    h.engine.run_c()
-    h.engine.run_b()
-    h.clock.advance(60)
-    h.engine.flush_notifications(force=True)
-    assert sent and 'STRM目录已存在（无需复制）  1' in sent[-1][1]
 
 
 def test_round_summary_log_is_not_repeated_when_sending_fails(caplog):

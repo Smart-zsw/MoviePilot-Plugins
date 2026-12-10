@@ -1,11 +1,11 @@
-"""同步引擎边界情况测试：配置变更、上传校验与删除守卫等。"""
+"""同步引擎边界情况测试：配置变更、上传校验、删除守卫，以及只改属性的文件不算变化。"""
 import logging
 import shutil
 import time
 
 from sqlalchemy.orm import sessionmaker
 
-from conftest import deleting, index_first, ops
+from .conftest import deleting, index_first, ops
 from app.plugins.localmirror115.adapters import RemoteUnknown
 from app.plugins.localmirror115.config import Config
 from app.plugins.localmirror115.engine import SyncEngine
@@ -322,11 +322,20 @@ def test_unknown_observation_is_postponed_not_spun(harness):
     assert h.repo.due(h.clock()) == []
 
 
-def test_scan_only_queues_differences(harness):
-    """扫描只将有变化的文件加入队列。"""
+def test_files_only_touched_are_not_reported_as_changes(harness, caplog):
+    """已同步的文件只是属性被碰了一下（改权限、媒体服务器刷新等），大小和修改时间都没变：不记“发现”，也没有要做的事。"""
+    import os
     h = harness()
-    for i in range(5):
-        h.write('S/e%d.nfo' % i, b'meta')
+    paths = [h.write('S/e%02d.nfo' % i, b'meta') for i in range(25)]
     h.settle()
-    h.engine.scan_once()
-    assert h.repo.counts()['pending'] == 0
+    h.run()
+    h.remote.calls.clear()
+    caplog.set_level(logging.INFO, logger='localmirror115')
+    for path in paths:
+        os.chmod(path, 0o600)
+    h.engine.hint_many([str(path) for path in paths], 'filesystem')
+    h.clock.advance(2)
+    h.engine.tick()
+    h.run()
+    assert not [r for r in caplog.records if r.getMessage().startswith('【发现】')]
+    assert not [call for call in h.remote.calls if call[0] in ('upload', 'delete')]

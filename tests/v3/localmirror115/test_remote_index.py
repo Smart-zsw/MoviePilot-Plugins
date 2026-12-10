@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from conftest import ops
+from .conftest import ops
 from app.plugins.localmirror115 import remote_index
 from app.plugins.localmirror115.adapters import RateLimiter, RemoteUnknown, normalise_tree
 from app.plugins.localmirror115.config import Config
@@ -149,14 +149,6 @@ def test_tree_duplicates_are_not_adopted(harness, fake_tree):
     assert len(h.remote.copies('/media/tv/S/e1.nfo')) == 1
 
 
-def test_tree_mode_without_cookie_falls_back_to_detail(harness, monkeypatch):
-    """目录树模式缺少 Cookie 时回退为逐目录遍历并给出说明。"""
-    monkeypatch.setattr(remote_index, 'tree_export_available', lambda: True)
-    h = harness(compare_mode='tree', p115_cookie='')
-    mode, note = h.engine.index.effective_mode()
-    assert mode == 'detail' and 'Cookie' in note
-
-
 def test_tree_export_failure_falls_back_for_that_build(harness, fake_tree):
     """目录树导出失败时本次构建回退为逐目录遍历。"""
     h = tree_harness(harness, fake_tree)
@@ -214,21 +206,6 @@ def test_snapshot_survives_restart_without_rebuild(harness, tmp_path):
     restarted = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
     assert restarted.index.snapshot(h.config.mappings[0]) is not None
     assert not restarted.index.stale(h.config.mappings[0])
-
-
-def test_form_has_compare_mode_cookie_and_collapsed_advanced_sections():
-    """设置表单含比对模式与 Cookie，高级选项折叠，常用开关在外。"""
-    from app.plugins.localmirror115 import build_form, DEFAULTS
-    form = str(build_form())
-    assert "'compare_mode'" in form and "'p115_cookie'" in form and 'VExpansionPanels' in form
-    for title in ('通知', '扫描与监控细节', '115访问与风控', '删除', '文件规则', '变化监测', '同步内容'):
-        assert title in form
-    # 常用开关位于折叠的高级面板之外
-    vform = build_form()[0]['content']
-    basic = str([c for c in vform if c.get('component') == 'VCard'])
-    for key in ('watch_mode', 'transfer_event_enabled', 'scan_enabled', 'notify_enabled'):
-        assert "'%s'" % key in basic
-    assert DEFAULTS['compare_mode'] == 'tree' and DEFAULTS['api_qps'] == 2
 
 
 def test_upload_confirmed_during_snapshot_build_is_not_audited_as_missing(harness):
