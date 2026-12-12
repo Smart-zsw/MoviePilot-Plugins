@@ -1,0 +1,49 @@
+/* 各组件共用的面板、计数徽标、小节标题与对话框海报，在组件的 scoped 样式里 @import 引入 */
+.mr-panel {
+  min-width: 0;
+  padding: 14px 18px 16px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), 0.02);
+}
+.mr-count {
+  display: inline-block;
+  min-width: 20px;
+  margin-inline-start: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.mr-section__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+.mr-section__head h3,
+.mr-heading {
+  margin: 0 0 2px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.mr-section__head p,
+.mr-hint {
+  max-width: 72ch;
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.mr-dialog-poster {
+  width: 44px;
+  aspect-ratio: 2 / 3;
+  margin-inline-end: 4px;
+  border-radius: 6px;
+  object-fit: cover;
+}

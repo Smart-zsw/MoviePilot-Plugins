@@ -1,0 +1,116 @@
+/* 各组件共用的面板、计数徽标、小节标题与对话框海报，在组件的 scoped 样式里 @import 引入 */
+.mr-panel[data-v-12f21394] {
+  min-width: 0;
+  padding: 14px 18px 16px;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), 0.02);
+}
+.mr-count[data-v-12f21394] {
+  display: inline-block;
+  min-width: 20px;
+  margin-inline-start: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.mr-section__head[data-v-12f21394] {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+.mr-section__head h3[data-v-12f21394],
+.mr-heading[data-v-12f21394] {
+  margin: 0 0 2px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.mr-section__head p[data-v-12f21394],
+.mr-hint[data-v-12f21394] {
+  max-width: 72ch;
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.mr-dialog-poster[data-v-12f21394] {
+  width: 44px;
+  aspect-ratio: 2 / 3;
+  margin-inline-end: 4px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+/* 宽度够放两栏（每栏至少 400px）时左右并排，否则单栏，说明文字不会被挤成好几行 */
+.mr-form[data-v-12f21394] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  gap: 24px 40px;
+}
+.mr-group--wide[data-v-12f21394],
+.mr-form__actions[data-v-12f21394] {
+  grid-column: 1 / -1;
+}
+.mr-group .mr-hint[data-v-12f21394] {
+  margin-bottom: 8px;
+}
+.mr-setting[data-v-12f21394] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 52px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.mr-setting > div[data-v-12f21394] {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.mr-setting strong[data-v-12f21394] {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.mr-setting span[data-v-12f21394] {
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.mr-setting .v-switch[data-v-12f21394] {
+  flex: none;
+}
+.mr-setting__short[data-v-12f21394] {
+  flex: none;
+  width: 132px;
+}
+.mr-setting__select[data-v-12f21394] {
+  flex: none;
+  width: 196px;
+}
+.mr-switches[data-v-12f21394] {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 0 32px;
+}
+.mr-switches__item[data-v-12f21394] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+.mr-switches__item .v-switch[data-v-12f21394] {
+  flex: none;
+}
+.mr-form__actions[data-v-12f21394] {
+  display: flex;
+  justify-content: flex-end;
+}

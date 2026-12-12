@@ -72,7 +72,9 @@ jobs:
 
             echo "打包 $plugin_id：$plugin_dir -> $asset"
             rm -f "$asset"
-            (cd "$(dirname "$plugin_dir")" && zip -r "$GITHUB_WORKSPACE/$asset" "$(basename "$plugin_dir")" -x "*/__pycache__/*" -x "*.pyc") >/dev/null
+            # 带网页的插件只打包构建好的 dist，前端源码（frontend/）不进安装包
+            (cd "$(dirname "$plugin_dir")" && zip -r "$GITHUB_WORKSPACE/$asset" "$(basename "$plugin_dir")" \
+              -x "*/__pycache__/*" -x "*.pyc" -x "*/frontend/*") >/dev/null
 
             # 重新发布同一版本时替换原有的 Release 与 Tag
             if gh release view "$tag" >/dev/null 2>&1; then

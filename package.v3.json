@@ -14,5 +14,19 @@
       "v1.0.1": "修复存储池、FUSE 挂载下部分删除未同步的问题；适配重新挂载、网络挂载、挂载无响应、时钟跳变等运行环境",
       "v1.0.0": "首次发布：本地媒体库实时同步至 115，非视频文件复制到 STRM 目录，支持带安全保护的同步删除"
     }
+  },
+  "MediaRequest": {
+    "name": "求片审批",
+    "description": "通过消息机器人求片，管理员审批后下载或订阅",
+    "labels": "消息通知,订阅,下载",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/Smart-zsw/MoviePilot-Plugins/main/icons/mediarequest.png",
+    "author": "Smart-zsw",
+    "level": 1,
+    "system_version": ">=3.3.1",
+    "release": true,
+    "history": {
+      "v1.0.0": "首次发布：机器人求片、机器人与网页整页审批、规则方案排序资源、整剧选季订阅并设订阅参数、可自选通知"
+    }
   }
 }

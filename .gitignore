@@ -9,3 +9,6 @@ __pycache__/
 *.db
 *.sqlite*
 .DS_Store
+
+# 前端依赖
+node_modules/
