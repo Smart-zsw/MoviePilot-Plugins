@@ -45,7 +45,7 @@ class MediaRequest(_PluginBase):
     plugin_name = '求片审批'
     plugin_desc = '通过消息机器人求片，管理员审批后下载或订阅'
     plugin_icon = 'https://raw.githubusercontent.com/Smart-zsw/MoviePilot-Plugins/main/icons/mediarequest.png'
-    plugin_version = '1.0.1'
+    plugin_version = '1.0.2'
     plugin_author = 'Smart-zsw'
     author_url = 'https://github.com/Smart-zsw'
     plugin_config_prefix = 'mediarequest_'
@@ -78,6 +78,7 @@ class MediaRequest(_PluginBase):
             self._service = Service(Host(self.post_message, self.chain.post_medias_message, self.__class__.__name__),
                                     self._store, settings, time.time, logger)
         self._service.host.open()
+        self._service.resume()
         self._web = WebApi(self._service)
         self._active = True
         data = self._store.data

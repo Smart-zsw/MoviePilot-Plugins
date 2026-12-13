@@ -55,7 +55,8 @@ class Host:
         self._found_lock = threading.Lock()
         self._gates = {lane: threading.BoundedSemaphore(limit) for lane, limit in LANES.items()}
         self._closed = False
-        self._closed_lock = threading.Lock()
+        self._queued = {}  # 还没开始的 task 任务 → 取消时的收尾函数
+        self._lock = threading.Lock()
 
     # ---------- 消息 ----------
     def callback(self, data):
@@ -95,30 +96,47 @@ class Host:
         """已启用的通知实例名称。"""
         return list(NotificationHelper().get_configs())
 
-    def spawn(self, work, lane='task'):
+    def spawn(self, work, lane='task', on_drop=None):
         """在后台线程执行耗时操作，同一用途（lane：task 识别搜索提交，send 发消息）同时运行的数量有上限，
-        多出的排队等。线程是守护线程，不会拖住 MoviePilot 退出。已经接下的任务（请求已标为处理中）都会做完；
-        插件停用后不再开线程，直接在当前线程里做（停用前已经在跑的任务要发的回复、通知）。"""
-        with self._closed_lock:
-            closed = self._closed
-        if closed:
-            return work()
+        多出的排队等。线程是守护线程，不会拖住 MoviePilot 退出。
+
+        插件停用时，还没开始的 task 任务取消：不再拿着停用了的插件去提交下载、建订阅，改为调用 on_drop 收尾
+        （退回占用的请求状态、告诉发起人）；已经开始的照常做完。消息照发，停用后直接在当前线程里发。"""
         gate = self._gates[lane]
+        with self._lock:
+            closed = self._closed
+            token = object()
+            if not closed and lane == 'task':
+                self._queued[token] = on_drop
+        if closed:
+            if lane == 'task':
+                return on_drop() if on_drop else None
+            return work()
 
         def run():
             with gate:
+                if lane == 'task':
+                    with self._lock:
+                        if token not in self._queued:
+                            return  # 排队时插件停用了，已经收尾
+                        del self._queued[token]
                 work()
         threading.Thread(target=run, name='%s-%s' % (self.plugin_id, lane), daemon=True).start()
 
     def open(self):
         """插件启用时允许再开线程。"""
-        with self._closed_lock:
+        with self._lock:
             self._closed = False
 
     def shutdown(self):
-        """插件停用或重载时调用：之后不再开新线程；已经在跑或排队的任务做完后线程退出。"""
-        with self._closed_lock:
+        """插件停用或重载时调用：之后不再开新线程；还在排队的 task 任务取消并在这里收尾（收尾的写入赶在数据仓库关闭之前），
+        已经在跑的做完后线程退出。"""
+        with self._lock:
             self._closed = True
+            dropped = [on_drop for on_drop in self._queued.values() if on_drop]
+            self._queued.clear()
+        for on_drop in dropped:
+            on_drop()
 
     # ---------- 影片 ----------
     def search_media(self, keyword):
@@ -160,10 +178,10 @@ class Host:
         return DownloadChain().get_no_exists_info(meta=self._meta(info, season), mediainfo=info)
 
     def library_state(self, media, season):
-        """媒体库情况：返回（是否已全部存在，媒体库信息）。媒体库信息含二级分类、各季总集数与缺失的季集。"""
+        """媒体库情况：返回（是否已全部存在，媒体库信息）。媒体库信息含是否已全部存在、二级分类、各季总集数与缺失的季集。"""
         info = self._recognize(media)
         exists, no_exists = self._no_exists(info, season)
-        library = {'category': info.category or '', 'seasons': {},
+        library = {'exists': exists, 'category': info.category or '', 'seasons': {},
                    'all_seasons': {str(k): len(v or []) for k, v in (info.seasons or {}).items()}}
         if exists:
             return True, library

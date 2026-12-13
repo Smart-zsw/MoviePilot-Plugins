@@ -13,7 +13,7 @@ NOTICE_TYPES = {
     'result': '审批结果', 'start': '开始下载', 'done': '已入库', 'sub_on': '订阅已启用',
     'sub_new': '订阅新集入库', 'sub_done': '订阅完成', 'all_in': '全库入库', 'all_sub': '新增订阅',
 }
-DEFAULT_NOTICES = {'result': True, 'start': False, 'done': True, 'sub_on': True, 'sub_new': True,
+DEFAULT_NOTICES = {'result': True, 'start': True, 'done': True, 'sub_on': True, 'sub_new': True,
                    'sub_done': True, 'all_in': False, 'all_sub': False}
 
 PENDING = 'pending'                      # 待审批
@@ -545,7 +545,8 @@ def match_requests(data, media_key, seasons, statuses):
     if not media_key:
         return []
     found = [r for r in list(data['requests'].values())
-             if r['status'] in statuses and r['media'].get('key') == media_key and season_matches(r.get('season'), seasons)]
+             if r['status'] in statuses and r['media'].get('key') == media_key
+             and season_matches(r.get('season'), seasons)]
     return sorted(found, key=lambda r: r['id'])
 
 
@@ -635,10 +636,13 @@ def number_ranges(numbers, fmt='%d'):
 
 
 def library_summary(library, limit=3):
-    """媒体库缺失情况的简短摘要：缺的季不超过 limit 时逐季列出，否则只写季数与集数；特别篇（第0季）单独一句。"""
+    """媒体库情况的简短摘要：已全部入库时为“已在媒体库”；缺的季不超过 limit 时逐季列出缺什么，否则只写季数与集数；
+    特别篇（第0季）单独一句。"""
+    if (library or {}).get('exists'):
+        return '已在媒体库'
     seasons = (library or {}).get('seasons')
     if not seasons:
-        return (library or {}).get('text') or '没有'
+        return '没有'
     regular = {int(k): v for k, v in seasons.items() if int(k) != 0}
     special = seasons.get('0')
     tail = '，特别篇也没有' if special else ''

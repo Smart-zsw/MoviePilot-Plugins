@@ -1,6 +1,14 @@
 """边界情况中不易一眼看出的问题：清理范围、整部剧与单季订阅、并发占用、结束后的事件、多季订阅的结局、
-单季请求对上整部剧的订阅、搜索超时后重搜。"""
-from app.plugins.mediarequest.core import APPROVED_SUBSCRIBE, CANCELLED, COMPLETED, PENDING, SUBSCRIBED, Settings
+单季请求对上整部剧的订阅、搜索超时后重搜、停用时排队任务的收尾、入库后媒体库情况的更新。"""
+import importlib
+import sys
+import threading
+import time
+import types
+from unittest import mock
+
+from app.plugins.mediarequest.core import (APPROVED_DOWNLOAD, APPROVED_SUBSCRIBE, CANCELLED, COMPLETED, DONE,
+                                           DOWNLOADING, PENDING, SUBSCRIBED, Settings)
 from app.plugins.mediarequest.service import SEARCH_TIMEOUT
 from app.plugins.mediarequest.web import WebApi
 
@@ -100,7 +108,7 @@ def test_timed_out_search_can_be_retried_and_late_result_is_dropped(env):
     service, host, clock, _ = env
     request = ask(service, MOM)
     stuck = []
-    host.spawn = lambda work, lane='task': stuck.append(work) if lane == 'task' else work()  # 搜索一直不返回
+    host.spawn = lambda work, lane='task', on_drop=None: stuck.append(work) if lane == 'task' else work()  # 搜索一直不返回
     service.handle_text(ADMIN, '#下载 %d' % request['id'])
     clock.now += SEARCH_TIMEOUT + 1
     service.tick()
@@ -111,3 +119,91 @@ def test_timed_out_search_can_be_retried_and_late_result_is_dropped(env):
     assert fresh['state'] == 'done'
     stuck[0]()
     assert service.results[request['id']] is fresh
+
+
+def test_stop_returns_requests_of_queued_downloads(env):
+    """管理员点了下载、任务还在排队时插件停用：下载不再提交，请求退回待选资源并存盘，占用释放（之后能重新选），
+    并告诉管理员这次没做。"""
+    service, host, clock, saved = env
+    request = ask(service, MOM)
+    service.handle_text(ADMIN, '#下载 %d' % request['id'])
+    host.hold = True
+    service.handle_text(ADMIN, '#选 %d 1' % request['id'])
+    assert request['status'] == DOWNLOADING
+    host.shutdown()
+    assert host.downloads == [] and request['status'] == APPROVED_DOWNLOAD
+    assert saved['data']['requests'][str(request['id'])]['status'] == APPROVED_DOWNLOAD
+    assert any('没有执行' in m for m in host.messages_to(ADMIN))
+    host.hold = False
+    service.handle_text(ADMIN, '#选 %d 1' % request['id'])
+    assert request['status'] == DOWNLOADING and request['hashes'] == ['hash-a']
+
+
+def test_resume_releases_downloads_that_never_got_a_torrent(env):
+    """提交下载时 MoviePilot 重启，请求停在“下载中”却没有种子：再启动时退回待选资源；有种子的不动。"""
+    service, host, clock, _ = env
+    stuck = ask(service, MOM)
+    host.medias = (None, [SHOW])
+    fine = ask(service, DAD, '某剧')
+    for request in (stuck, fine):
+        service.store.set_status(request, DOWNLOADING, clock())
+    fine['hashes'].append('hash-b')
+    service.resume()
+    assert stuck['status'] == APPROVED_DOWNLOAD and fine['status'] == DOWNLOADING
+
+
+def test_arrival_refreshes_library_state(env):
+    """请求上的媒体库情况是求片时查的：入库后要重新查，页面上不能还写着“没有”。早先版本记下的请求启动时补查一次。"""
+    service, host, clock, _ = env
+    request = ask(service, MOM)
+    service.handle_text(ADMIN, '#下载 %d' % request['id'])
+    service.handle_text(ADMIN, '#选 %d 1' % request['id'])
+    web = WebApi(service)
+    assert web.request_view(request)['library'] == '没有'
+    host.library = (True, {'exists': True, 'category': '', 'seasons': {}})
+    service.on_transfer('hash-a', 'tmdb:1', '沙丘', None, [])
+    settle(service, clock)
+    assert request['status'] == DONE and web.request_view(request)['library'] == '已在媒体库'
+    request['library'] = {'category': '', 'seasons': {}}  # 早先版本记下的媒体库情况
+    service.resume()
+    assert request['library']['exists'] is True
+
+
+def _real_host(monkeypatch):
+    """按生产代码加载 host.py：它引用的 MoviePilot 模块换成什么属性都有的替身。"""
+    class Anything(types.ModuleType):
+        def __getattr__(self, name):
+            return mock.MagicMock(name=name)
+    for name in ('app.chain', 'app.chain.download', 'app.chain.media', 'app.chain.search', 'app.chain.subscribe',
+                 'app.schemas', 'app.schemas.types', 'app.sdk', 'app.sdk.config', 'app.sdk.media', 'app.sdk.services'):
+        monkeypatch.setitem(sys.modules, name, Anything(name))
+    sys.modules.pop('app.plugins.mediarequest.host', None)
+    module = importlib.import_module('app.plugins.mediarequest.host')
+    sys.modules.pop('app.plugins.mediarequest.host')  # 不留给其他测试
+    delattr(sys.modules['app.plugins.mediarequest'], 'host')
+    return module
+
+
+def test_host_stop_cancels_only_tasks_still_waiting(monkeypatch):
+    """宿主的后台执行：停用时正在跑的任务做完，排队等名额的取消并收尾，停用后再来的任务直接收尾，消息照常发。"""
+    host = _real_host(monkeypatch).Host(None, None, 'MediaRequest')
+    host._gates['task'] = threading.BoundedSemaphore(1)
+    started, release, ran, dropped = threading.Event(), threading.Event(), [], []
+
+    def first():
+        started.set()
+        release.wait(5)
+        ran.append('first')
+    host.spawn(first, on_drop=lambda: dropped.append('first'))
+    assert started.wait(5)
+    host.spawn(lambda: ran.append('second'), on_drop=lambda: dropped.append('second'))
+    host.shutdown()
+    assert dropped == ['second']
+    release.set()
+    deadline = time.time() + 5
+    while any(t.name == 'MediaRequest-task' for t in threading.enumerate()) and time.time() < deadline:
+        time.sleep(0.01)
+    assert ran == ['first']
+    host.spawn(lambda: ran.append('late'), on_drop=lambda: dropped.append('late'))
+    host.spawn(lambda: ran.append('message'), 'send')
+    assert dropped == ['second', 'late'] and ran == ['first', 'message']

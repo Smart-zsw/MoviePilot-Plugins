@@ -20,13 +20,14 @@
     "name": "求片审批",
     "description": "通过消息机器人求片，管理员审批后下载或订阅",
     "labels": "消息通知,订阅,下载",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "icon": "https://raw.githubusercontent.com/Smart-zsw/MoviePilot-Plugins/main/icons/mediarequest.png",
     "author": "Smart-zsw",
     "level": 1,
     "system_version": ">=3.3.1",
     "release": true,
     "history": {
+      "v1.0.2": "“开始下载”通知默认开启；入库后更新请求的媒体库情况；停用或更新时排队中的操作退回原状态；修复重启后请求停在下载中",
       "v1.0.1": "候选影片用 MoviePilot 影片列表展示并链到详情页；接口按 V3 规范统一响应与状态码；错误提示不再重复弹出；修复设置有误时加载失败",
       "v1.0.0": "首次发布：机器人求片、机器人与网页整页审批、规则方案排序资源、整剧选季订阅并设订阅参数、可自选通知"
     }

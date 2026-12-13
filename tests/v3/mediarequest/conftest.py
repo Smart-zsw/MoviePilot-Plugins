@@ -47,7 +47,9 @@ class FakeHost:
         self.sent = []
         self.candidates = []  # 发出的影片候选列表：(接收人, 说明, 影片身份键列表)
         self.medias = (None, [MOVIE])
-        self.library = (False, {'category': '', 'seasons': {}})
+        self.library = (False, {'exists': False, 'category': '', 'seasons': {}})
+        self.hold = False  # 为真时识别、搜索、提交这类任务先排着（held），模拟排队；shutdown() 取消它们
+        self.held = []
         self.existing_sid = None
         self.existing_state = 'R'
         self.following = []  # 整部剧已在订阅中的季
@@ -68,10 +70,19 @@ class FakeHost:
         """记录消息。"""
         self.sent.append((addr.key, title or '', text or ''))
 
-    @staticmethod
-    def spawn(work, lane='task'):
-        """立即执行后台任务。"""
-        work()
+    def spawn(self, work, lane='task', on_drop=None):
+        """立即执行后台任务；hold 为真时 task 任务先排着。"""
+        if self.hold and lane == 'task':
+            self.held.append((work, on_drop))
+        else:
+            work()
+
+    def shutdown(self):
+        """插件停用：排着的任务取消并收尾。"""
+        held, self.held = self.held, []
+        for _, on_drop in held:
+            if on_drop:
+                on_drop()
 
     def send_medias(self, addr, title, medias):
         """记录发出的影片候选列表。"""

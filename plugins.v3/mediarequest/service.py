@@ -9,8 +9,8 @@ from .core import (ACTIVE, ALLOWED, APPLYING, APPROVED_DOWNLOAD, APPROVED_SUBSCR
                    OWN_ACTION_SECONDS, OWNER_KEY, PENDING, PICK, REJECTED, RESULTS_TTL, SESSION_TTL, STATUS_LABELS,
                    SUB_LINKABLE, SUB_OPEN, SUB_TRACKED, SUBSCRIBED, TODO, Addr, Batcher, after_subscription, batch_text,
                    count_recent, filter_entries, is_tv, is_whole_series, keyword_problem, library_summary,
-                   match_requests, media_label, media_link, missing_seasons, parse_command, parse_seasons, request_label,
-                   request_seasons, resource_line, same_request, subscription_covers)
+                   match_requests, media_label, media_link, missing_seasons, parse_command, parse_seasons,
+                   request_label, request_seasons, resource_line, same_request, subscription_covers)
 from .log import account, fmt, who
 from .rules import RuleError, default_scheme, normalize_scheme, pick_scheme, rank
 
@@ -620,7 +620,12 @@ class Service:
                     request['id'], '（规则排除了 %d 个）' % len(dropped) if dropped else '', self.p, request['id'],
                     self.p, request['id']))
             self._show_page(addr, request)
-        self._spawn(addr, work, request['id'])
+
+        def undo():
+            """插件停用时搜索还没开始：结果标成没进行，页面不再一直显示搜索中。"""
+            result.update(state='error', error='插件停用了，这次搜索没有进行')
+            self.store.touch()
+        self._spawn(addr, work, request['id'], undo)
         return True, '已开始搜索'
 
     def rerank(self, request, scheme):
@@ -639,7 +644,8 @@ class Service:
         if busy:
             return False, busy
         with self._preparing(request['id']):
-            if not self._claim(request, CAN_DOWNLOAD, DOWNLOADING, name):
+            was = self._claim(request, CAN_DOWNLOAD, DOWNLOADING, name)
+            if not was:
                 self._release(request['id'])
                 return False, self._handled(addr, request)
             resource = entry['resource']
@@ -673,7 +679,15 @@ class Service:
                               'hash %s' % torrent_hash[:8], subject=label))
             self._reply(addr, '#%d 已开始下载：%s' % (request['id'], resource.get('title') or ''))
             self._notify(request, 'start')
-        self._spawn(addr, work, request['id'])
+
+        def undo():
+            """插件停用时下载还没提交：请求退回占用前的状态。"""
+            with self.store.lock:
+                if request['status'] == DOWNLOADING and not request['hashes']:
+                    self.store.set_status(request, was, self.clock())
+                    self.store.commit()
+                self._own.pop(request['id'], None)
+        self._spawn(addr, work, request['id'], undo)
         return True, '已提交下载'
 
     def subscribe(self, addr, name, request, seasons, params=None, enable=False):
@@ -1010,13 +1024,49 @@ class Service:
             status = DONE if request['status'] == DOWNLOADING else request['status']
             self.store.set_status(request, status, self.clock())
             self.store.record(self.clock(), 'episodes' if subscribed else 'done', request, detail)
+            request['library_stale'] = True
             self.store.commit()
+        self._spawn(None, lambda: self._refresh_library(rid))
         self.log.info(fmt('入库', '新集入库' if subscribed else '已入库', detail, '%d 个文件' % group['count'],
                           subject=self._subject(request)))
         if subscribed:
             self._notify(request, 'sub_new', detail=detail or '')
         else:
             self._notify(request, 'done', detail=(detail + ' ') if detail else '')
+
+    def _refresh_library(self, rid):
+        """有文件入库后重新查一次媒体库，请求上的媒体库情况跟着更新（已在媒体库，或还缺哪几集）。"""
+        request = self.store.request(rid)
+        if request is None:
+            return
+        _, library = self.host.library_state(request['media'], request.get('season'))
+        with self.store.lock:
+            if self.store.request(rid) is request:
+                request['library'] = library
+                request.pop('library_stale', None)
+                self.store.commit()
+
+    def resume(self):
+        """插件启用时接上上次没做完的事：
+        - 停在“下载中”却一个种子都没有的请求（提交下载时插件停用或 MoviePilot 重启，下载没提交成）退回待选资源。
+          要是下载其实提交成了，随后的下载事件会把种子对上，请求回到下载中；
+        - 入库后还没来得及更新媒体库情况的请求（包括早先版本记下的）重新查一次媒体库。"""
+        now, stale = self.clock(), []
+        with self.store.lock:
+            with self._busy_lock:
+                busy = set(self._busy)
+            reverted = [r for r in self.store.requests()
+                        if r['status'] == DOWNLOADING and not r['hashes'] and r['id'] not in busy]
+            for request in reverted:
+                self.store.set_status(request, APPROVED_DOWNLOAD, now)
+            if reverted:
+                self.store.commit()
+            stale = [r['id'] for r in self.store.requests() if r['status'] not in CLOSED
+                     and (r.get('library_stale') or 'exists' not in (r.get('library') or {}))]
+        for request in reverted:
+            self.log.info(fmt('启动', '下载没提交成，退回待选资源', subject=self._subject(request)))
+        for rid in stale:
+            self._spawn(None, lambda rid=rid: self._refresh_library(rid))
 
     def _expire(self, now):
         """待审批超过设定天数的请求标记过期；已结束超过保留天数的请求删除。"""
@@ -1123,9 +1173,9 @@ class Service:
         self.outbox.put((addr.channel, addr.source), lambda: self.host.send(
             addr, title, text, buttons=buttons, image=image, link=link, reply=reply), subject=who(addr))
 
-    def _spawn(self, addr, work, rid=None):
-        """在后台执行耗时操作（沿用发起时的指令上下文）；出错时记日志并告诉发起人。
-        rid 为这次操作占用的请求：后台任务都没能启动时释放占用。"""
+    def _spawn(self, addr, work, rid=None, undo=None):
+        """在后台执行耗时操作（沿用发起时的指令上下文）；出错时记日志并告诉发起人。rid 为这次操作占用的请求。
+        插件停用时还没开始的操作不再执行：undo 退回为它改过的状态，释放占用，并告诉发起人这次没做。"""
         said = getattr(self._said, 'text', '')
 
         def run():
@@ -1134,8 +1184,19 @@ class Service:
             except Exception as error:
                 self.log.exception(fmt('错误', '后台处理失败', str(error)))
                 self._reply(addr, '处理失败：%s' % error)
+
+        def dropped():
+            try:
+                if undo is not None:
+                    undo()
+            except Exception as error:
+                self.log.exception(fmt('错误', '取消后台操作时出错', str(error)))
+            finally:
+                if rid is not None:
+                    self._release(rid)
+            self._reply(addr, '插件停用或正在更新，这次操作没有执行，请稍后再试一次。')
         try:
-            self.host.spawn(run)
+            self.host.spawn(run, on_drop=dropped)
         except Exception:
             if rid is not None:
                 self._release(rid)
