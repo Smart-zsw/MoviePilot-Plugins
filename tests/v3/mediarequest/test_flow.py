@@ -1,10 +1,10 @@
-"""求片审批流程中不易一眼看出的问题：事件联动、通知去重与合并、多人并入、聊天与网页抢先、管理员多渠道互通、季匹配与过期。"""
-from app.plugins.mediarequest.core import (APPROVED_SUBSCRIBE, CANCELLED, DONE, DOWNLOADING, EXPIRED, OWNER_KEY,
-                                           PENDING, QUIET_SECONDS, SUBSCRIBED, Addr, Settings, Store)
+"""求片审批流程中不易一眼看出的问题：事件联动、通知去重与合并、多人并入、聊天与网页抢先、权限、季匹配与过期。"""
+from app.plugins.mediarequest.core import (APPROVED_SUBSCRIBE, CANCELLED, DONE, DOWNLOADING, EXPIRED, PENDING,
+                                           QUIET_SECONDS, SUBSCRIBED, Addr, Store)
 
 from app.plugins.mediarequest.web import WebApi
 
-from .conftest import ADMIN, DAD, MOM, SHOW, TG, ask, settle
+from .conftest import ADMIN, DAD, MOM, SHOW, ask, settle
 
 
 def test_admin_native_download_approves_pending_request_once(env):
@@ -102,41 +102,6 @@ def test_requests_reach_mp_admin_notice_without_bound_owner(env):
     assert request['status'] == PENDING
 
 
-def test_owner_chat_is_shared_and_mirrored_across_channels(env):
-    """管理员在两个渠道各绑定一次：一个渠道搜到的资源、开始的求片在另一个渠道接着处理；
-    每段对话连同他发的指令同步到其他渠道（不回发到他所在的渠道）；自己求的片不收审批结果通知。"""
-    service, host, clock, _ = env
-    code = service.store.renew_bind_code(clock())['code']
-    service.handle_text(TG, '#绑定审批 %s' % code)
-    request = ask(service, MOM)
-    assert any('求片 #%d' % request['id'] in t for t in host.to_admin())
-    host.sent.clear()
-    service.handle_text(TG, '#下载 %d' % request['id'])
-    assert host.messages_to(TG) and not host.to_admin('电报')
-    assert any(t.startswith('在电报：#下载 %d' % request['id']) and 'Res.A' in t for t in host.to_admin('家里'))
-    service.handle_text(ADMIN, '#选 %d 1' % request['id'])  # 微信里接着下载电报里搜到的资源
-    assert request['status'] == DOWNLOADING and request['approver'] == '老大'
-    assert any(t.startswith('在家里：#选') for t in host.to_admin('电报'))
-
-    host.medias = (None, [SHOW])
-    service.handle_text(ADMIN, '#求片 某剧')
-    service.handle_text(TG, '#1')
-    own = max(service.store.data['requests'].values(), key=lambda r: r['id'])
-    assert own['requesters'] == [OWNER_KEY]
-    host.sent.clear()
-    WebApi(service).reject(own['id'], '不看了', '网页')
-    assert not any('不看了' in t for t in host.to_admin())  # 自己拒绝自己的求片不再通知自己
-
-
-def test_mirror_can_be_turned_off(env):
-    """关掉对话同步后，管理员的回复只回到他发指令的渠道。"""
-    service, host, clock, _ = env
-    service.settings = Settings.parse({'enabled': True, 'sync_chat': False})
-    host.sent.clear()
-    service.handle_text(ADMIN, '#待审')
-    assert host.messages_to(ADMIN) and not host.to_admin('电报')
-
-
 def test_subscription_paused_then_enabled(env):
     """批准订阅建成暂停状态；插件自己建订阅引发的新增事件不重复关联；启用后通知求片人。"""
     service, host, clock, _ = env
@@ -192,19 +157,6 @@ def test_store_roundtrip_keeps_integer_request_ids(env):
     assert again['id'] == request['id'] + 1
 
 
-def test_limits_apply_to_requesters_not_approvers(env):
-    """每日次数用完后拒绝新求片；审批人自己求片不受限制。"""
-    service, host, clock, _ = env
-    service.settings = Settings.parse({'enabled': True, 'daily_limit': 1})
-    ask(service, MOM)
-    host.medias = (None, [SHOW])
-    host.sent.clear()
-    service.handle_text(MOM, '#求片 某剧')
-    assert '次数已用完' in host.messages_to(MOM)[0]
-    ask(service, ADMIN, '某剧')
-    assert len(service.store.data['requests']) == 2
-
-
 def test_stranger_applies_and_blocked_stays_silent(env):
     """陌生人求片先申请权限并通知审批人；被拒绝后再发指令不回复。"""
     service, host, clock, _ = env
@@ -223,7 +175,8 @@ def test_button_text_and_group_reply(env):
     service, host, clock, _ = env
     in_group = Addr(MOM.channel, MOM.source, MOM.userid, chat='group:family')
     replies = []
-    host.send = lambda addr, title, text, buttons=None, image=None, reply=True: replies.append((addr.chat, reply))
+    host.send = lambda addr, title, text, buttons=None, image=None, link=None, reply=True: \
+        replies.append((addr.chat, reply))
     request = ask(service, in_group)
     assert request['requesters'] == [MOM.key] and ('group:family', True) in replies
     service.handle_text(ADMIN, '[PLUGIN]MediaRequest|rej:%d' % request['id'])

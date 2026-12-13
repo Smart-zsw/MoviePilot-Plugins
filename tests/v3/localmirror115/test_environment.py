@@ -91,6 +91,7 @@ def test_offline_disk_is_not_mistaken_for_a_renumbering(harness):
     h.settle(scans=2)
     h.run()
     assert h.asset('Disk2/e1.nfo')['a_dev'] == 222 and (h.c / 'Disk2' / 'e1.nfo').exists()
+    assert h.remote.copies('/media/tv/Disk2/e1.nfo')  # 115 上的副本也还在
     assert h.asset('keep.nfo')['a_dev'] == _real_dev(h)
     assert h.repo.counts()['postponed'] == 2
 

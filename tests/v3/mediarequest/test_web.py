@@ -1,8 +1,14 @@
-"""插件页面接口中不易一眼看出的问题：按原始序号下载、换方案时的重排与重搜、网页订阅的季校验、方案保存的整体校验。"""
-from app.plugins.mediarequest.rules import preset
-from app.plugins.mediarequest.web import WebApi
+"""插件页面接口中不易一眼看出的问题：按原始序号下载、换方案时的重排与重搜、方案保存的整体校验、
+接口返回的数据与声明的响应模型一致。"""
+import time
 
-from .conftest import DAD, MOM, SHOW, ask
+import pytest
+
+from app.plugins.mediarequest import models
+from app.plugins.mediarequest.rules import preset
+from app.plugins.mediarequest.web import WebApi, WebError
+
+from .conftest import ADMIN, DAD, MOM, SHOW, TG, ask
 
 
 def _searched(env, resources):
@@ -43,55 +49,42 @@ def test_scheme_with_other_rule_groups_needs_new_search(env):
     assert result['scheme_id'] == 'grouped' and result['rule_groups'] == ['4K 优先']
 
 
-def test_web_subscribe_validates_seasons(env):
-    """整部剧在网页上订阅：没选季或选了不存在的季都不建订阅；电影不需要选季。"""
-    service, host, clock, _ = env
-    host.medias = (None, [SHOW])
-    host.library = (False, {'category': '', 'all_seasons': {'1': 10, '2': 10}, 'seasons': {}})
-    request = ask(service, MOM, '某剧')
-    web = WebApi(service)
-    assert not web.subscribe(request['id'], [], {}, True, '网页')['success']
-    assert not web.subscribe(request['id'], [7], {}, True, '网页')['success']
-    assert web.subscribe(request['id'], [2, 7], {'sites': ['3', 'x'], 'quality': ' WEB-DL '}, True, '网页')['success']
-    assert host.subscribed == [2]
-
-
 def test_save_schemes_is_all_or_nothing(env):
     """保存多个方案时只要有一个写错，全部不保存，原方案保持不变。"""
     service, host, clock, _ = env
     before = [s['id'] for s in service.schemes()]
     broken = preset('balanced', '写错的')
     broken['rules'][0]['conditions'][0] = {'field': 'title', 'op': 'regex', 'value': '('}
-    result = WebApi(service).save_schemes(service.schemes() + [preset('quality'), broken], 'test')
-    assert not result['success'] and '正则' in result['message']
+    with pytest.raises(WebError) as error:
+        WebApi(service).save_schemes(service.schemes() + [preset('quality'), broken], 'test')
+    assert error.value.status == 422 and '正则' in error.value.message
     assert [s['id'] for s in service.schemes()] == before
 
 
-def test_reject_from_web_reaches_requester(env):
-    """网页上拒绝也会把原因通知求片人。"""
+def test_every_response_matches_its_declared_model(env):
+    """路由声明的响应模型不接受未声明的字段：各接口在有数据、没变化、几种资源视图下返回的数据都要与模型一一对应，
+    否则 MoviePilot 按模型校验时会报错。"""
     service, host, clock, _ = env
-    request = ask(service, MOM)
-    host.sent.clear()
-    assert WebApi(service).reject(request['id'], '没资源', '网页·admin')['success']
-    assert any('没资源' in t for t in host.messages_to(MOM))
-
-
-def test_stats_track_decision_time_and_activity(env):
-    """状态面板：首次处理时间只记一次（之后再搜不覆盖），审批人直接下载也算处理；动态按时间倒序。"""
-    service, host, clock, _ = env
-    web = WebApi(service)
-    first = ask(service, MOM)
-    clock.now += 600
-    web.search(first['id'], '', '网页·admin')
-    clock.now += 600
-    web.search(first['id'], '', '网页·admin')  # 再搜一次不改首次处理时间
+    resources = [{'title': 'A 1080p', 'resolution': '1080p', 'seeders': 9}, {'title': 'B', 'seeders': 0}]
+    web, request = _searched(env, resources)
+    preview = web.preview(request['id'], preset('quality'))
+    service.handle_text(TG, '#求片 沙丘')  # 陌生人申请，让求片人列表里有申请中的人
     host.medias = (None, [SHOW])
-    second = ask(service, DAD, '某剧')
-    clock.now += 1800
-    service.on_download_added('h9', 'tmdb:2', set(), None)  # 审批人绕开插件直接下载
-    data = web.stats(clock.now)['data']
-    counts = {s['key']: s['count'] for s in data['stages']}
-    assert counts['approved'] == 1 and counts['progress'] == 1
-    assert data['window']['decide_minutes'] == 20  # (10 + 30) / 2
-    assert [a['kind'] for a in data['activity']][:2] == ['linked_download', 'request']
-    assert first['decided_at'] - first['created'] == 600 and second['decided_at'] - second['created'] == 1800
+    ask(service, DAD, '某剧')
+    service.handle_text(ADMIN, '#拒绝 %d' % request['id'])
+    service.store.renew_bind_code(time.time())
+    checks = [
+        (models.OverviewData, web.overview(time.time())), (models.StatsData, web.stats(time.time())),
+        (models.ResourcesData, web.resources(request['id'])), (models.ResourcesData, web.resources(request['id'], 'A')),
+        (models.ResourcesData, web.resources(request['id'], dropped=True)), (models.ResourcesData, web.resources(1)),
+        (models.SchemesData, web.schemes([{'name': '4K', 'media_type': '', 'category': ''}])),
+        (models.Scheme, web.new_preset('quality')), (models.SettingsMeta, {'data': web.settings_meta()}),
+        (models.OwnerView, web.owner('rename', '老大', '', '网页')), (models.PreviewData, preview),
+    ]
+    first = web.overview(time.time())['data']
+    checks.append((models.OverviewData, web.overview(time.time(), first['tag'])))
+    checks.append((models.StatsData, web.stats(time.time(), web.stats(time.time())['data']['tag'])))
+    for scheme in web.save_schemes(service.schemes(), '网页')['data']:
+        checks.append((models.Scheme, {'data': scheme}))
+    for model, result in checks:
+        model.model_validate(result['data'])

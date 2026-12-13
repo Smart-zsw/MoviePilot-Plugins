@@ -110,6 +110,8 @@ def test_bind_code_locks_until_owner_renews(env):
     wrong = '%06d' % ((int(code) + 1) % 1000000)
     for _ in range(BIND_MISS_LIMIT):
         service.handle_text(TG, '#绑定审批 %s' % wrong)
+    service.handle_text(TG, '#绑定审批 %s' % code)  # 锁定后连正确的码也不能用
+    assert store.owner_account(TG.key) is None
     assert WebApi(service).overview(clock())['data']['bind']['locked']
     assert any('绑定码已锁定' in t for t in host.to_admin())
     assert WebApi(service).renew_bind(clock())['success']

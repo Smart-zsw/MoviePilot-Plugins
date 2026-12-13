@@ -1,23 +1,25 @@
 import { importShared } from './__federation_fn_import.js';
 
-const {inject,reactive} = await importShared('vue');
+const {inject} = await importShared('vue');
 
 
 /** 插件接口的路径前缀。 */
 const pluginBase = pluginId => `plugin/${pluginId || 'MediaRequest'}`;
 
-/** 取出接口 {success, message, data} 中的数据；失败时抛出带提示的错误。 */
+/** 取出接口 {success, message, data} 中的数据；操作被拒绝时抛出带提示的错误。 */
 function unwrap(response) {
-  if (response && Object.prototype.hasOwnProperty.call(response, 'success')) {
-    if (response.success === false) throw new Error(response.message || '操作失败')
-    return response.data
-  }
-  return response?.data ?? response
+  if (response?.success === false) throw new Error(response.message || '操作失败')
+  return response?.data
 }
 
-/** 调用插件接口并返回 {data, message}；失败时抛错。 */
+/**
+ * 请求选项：关掉宿主请求层的统一提示。出错时由组件在合适的位置自己提示（或显示在页面里），同一个错误不会弹两次。
+ */
+const QUIET = { feedback: 'silent' };
+
+/** 调用插件接口并返回 {data, message}；操作被拒绝或请求出错时抛出带提示的错误。 */
 async function call(api, method, url, payload) {
-  const response = method === 'get' ? await api.get(url, { params: payload }) : await api.post(url, payload || {});
+  const response = method === 'get' ? await api.get(url, { params: payload, ...QUIET }) : await api.post(url, payload || {}, QUIET);
   return { data: unwrap(response), message: response?.message || '' }
 }
 
@@ -143,26 +145,25 @@ function posterUrl(url) {
 }
 
 /**
- * MoviePilot 前端插件 SDK（v1）：宿主通过 hostSdk 属性或注入键 moviepilot:sdk 提供。
- * 在 setup 里调用；宿主没提供某项能力时各函数退回插件自己的做法，旧版宿主也能用。
+ * MoviePilot 前端插件 SDK（v1）：宿主通过 hostSdk 属性或注入键 moviepilot:sdk 提供，在 setup 里调用。
+ * 插件要求的 MoviePilot 版本都带这一版 SDK；拿不到时（未知的主版本）提示不显示、确认用浏览器的确认框。
  */
 function useHost(props) {
   const injected = inject('moviepilot:sdk', null);
-  const legacyToast = inject('moviepilot:toast', null);
   const sdk = () => {
     const candidate = props.hostSdk ?? injected;
-    return candidate && typeof candidate.supports === 'function' ? candidate : null
+    return candidate?.apiVersion === 1 && typeof candidate.supports === 'function' ? candidate : null
   };
-  // 宿主没有提示条时用组件自己的：组件模板里放一个绑定 host.fallback 的 VSnackbar
-  const fallback = reactive({ show: false, text: '', color: 'success' });
   return {
-    fallback,
-    /** 显示提示：优先用宿主的提示条。 */
+    /** 用宿主的提示条显示（加载失败、保存失败等关键错误在页面里另有显示）。 */
     notify(text, color = 'success') {
-      const toast = sdk()?.supports('ui.toast') ? sdk().ui.toast : legacyToast;
-      const show = toast?.[['error', 'warning', 'info'].includes(color) ? color : 'success'];
-      if (typeof show === 'function') show(text);
-      else Object.assign(fallback, { show: true, text, color });
+      if (!sdk()?.supports('ui.toast')) return
+      sdk().ui.toast[['error', 'warning', 'info'].includes(color) ? color : 'success'](text);
+    },
+    /** 确认框，返回是否确认。 */
+    async confirm(options) {
+      if (sdk()?.supports('ui.confirm')) return sdk().ui.confirm(options)
+      return window.confirm([options.title, options.content].filter(Boolean).join('\n\n'))
     },
     /** 打开侧边栏的审批工作台；stage、rid 用于直接定位到某个阶段或请求。走宿主导航，沿用宿主的路由权限检查。 */
     openWorkbench(pluginId, stage, rid) {
@@ -172,15 +173,11 @@ function useHost(props) {
       const suffix = new URLSearchParams(query).toString();
       window.location.hash = `#${path}${suffix ? `?${suffix}` : ''}`;
     },
-    /** MoviePilot 的下载目录（保存路径选项）。 */
-    async downloadPaths(api) {
-      if (sdk()?.supports('catalogs.downloadDirectories')) {
-        const dirs = await sdk().catalogs.downloadDirectories();
-        return dirs.map(d => d.downloadPath || d.path).filter(Boolean)
-      }
-      const result = await api.get('download/paths');
-      const dirs = Array.isArray(result) ? result : result?.data || [];
-      return dirs.map(d => d.save_path || d.download_path).filter(Boolean)
+    /** MoviePilot 的下载目录（保存路径选项），与 MoviePilot 订阅编辑框一致。 */
+    async downloadPaths() {
+      if (!sdk()?.supports('catalogs.downloadDirectories')) return []
+      const dirs = await sdk().catalogs.downloadDirectories();
+      return dirs.map(d => d.downloadPath || d.path).filter(Boolean)
     },
   }
 }
@@ -189,7 +186,7 @@ function useHost(props) {
  * 等本插件的样式表加载完：联邦组件先渲染、样式后到，直接显示会先闪一下没有样式的页面。
  * 最多等 3 秒，超时也照常显示。
  */
-const assetBase = new URL(/* @vite-ignore */ '.', import.meta.url).href;  // 本插件构建产物所在目录（插件分身有自己的目录）
+const assetBase = new URL(/* @vite-ignore */ '.', import.meta.url).href;  // 本插件构建产物所在目录（按插件 ID 访问）
 
 function stylesReady() {
   const links = [...document.querySelectorAll('link[rel="stylesheet"]')].filter(l => l.href.startsWith(assetBase));
@@ -213,4 +210,4 @@ const _export_sfc = (sfc, props) => {
   return target;
 };
 
-export { _export_sfc as _, pluginBase as a, posterUrl as b, call as c, clone as d, effectOptions as e, stylesReady as f, formatTime as g, stageMeta as h, initial as i, unwrap as j, activityView as k, durationText as l, names as n, pubTime as p, qualityOptions as q, resolutionOptions as r, sizeText as s, timeAgo as t, useHost as u };
+export { QUIET as Q, _export_sfc as _, pluginBase as a, posterUrl as b, call as c, clone as d, effectOptions as e, stylesReady as f, formatTime as g, stageMeta as h, initial as i, unwrap as j, activityView as k, durationText as l, names as n, pubTime as p, qualityOptions as q, resolutionOptions as r, sizeText as s, timeAgo as t, useHost as u };

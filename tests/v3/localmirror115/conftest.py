@@ -46,6 +46,28 @@ class HostPluginBase:
     def post_message(self, **kwargs):
         """通知在测试中不发送。"""
 
+    stores = {}  # 插件 ID -> 插件数据与配置；与 MoviePilot 一样按插件 ID 保存，重载出的新实例读到同一份
+
+    def _store(self):
+        """本插件的数据与配置。"""
+        return HostPluginBase.stores.setdefault(type(self).__name__, {'data': {}, 'config': {}})
+
+    def get_data(self, key):
+        """读取插件数据。"""
+        return self._store()['data'].get(key)
+
+    def save_data(self, key, value):
+        """保存插件数据。"""
+        self._store()['data'][key] = value
+
+    def del_data(self, key):
+        """删除插件数据。"""
+        self._store()['data'].pop(key, None)
+
+    def update_config(self, config):
+        """保存插件配置。"""
+        self._store()['config'] = dict(config)
+
 
 class HostEvents:
     """宿主事件管理器替身：记录插件注册的事件类型。"""
@@ -60,18 +82,29 @@ class HostEvents:
         return lambda function: function
 
 
-class HostChain:
-    """宿主 ``ChainBase`` 替身：记录调用的存储方法，不返回结果。"""
+class HostStorageChain:
+    """宿主 ``StorageChain`` 替身：记录调用的存储方法，不返回结果。"""
 
     calls = []
-
-    def run_module(self, method, **kwargs):
-        """记录一次宽松调用。"""
-        self.calls.append(method)
 
     def run_module_strict(self, method, **kwargs):
         """记录一次严格调用。"""
         self.calls.append(method)
+
+    def __getattr__(self, method):
+        """存储链的其他方法（get_folder、upload_file 等）：记录调用。"""
+        return lambda **kwargs: self.calls.append(method)
+
+
+class HostStorageHelper:
+    """宿主 ``StorageHelper`` 替身：storages 是 MoviePilot 里配置的存储，测试可以替换。"""
+
+    storages = [types.SimpleNamespace(id='storage-115a', type='u115', name='115网盘')]
+
+    @classmethod
+    def get_storagies(cls):
+        """返回配置的存储。"""
+        return list(cls.storages)
 
 
 class CronTrigger:
@@ -114,7 +147,9 @@ def install_host():
     _module('app.sdk.events', eventmanager=HostEvents())
     _module('app.sdk.logging', logger=logging.getLogger('localmirror115'))
     _module('app.sdk.database', plugin_declarative_base=declarative_base)
-    _module('app.sdk.chain', ChainBase=HostChain)
+    _module('app.sdk.services', StorageHelper=HostStorageHelper)
+    _module('app.chain', __path__=[])
+    _module('app.chain.storage', StorageChain=HostStorageChain)
     _module('app.schemas', __path__=[])
     _module('app.schemas.types',
             EventType=types.SimpleNamespace(TransferComplete='main', AudioTransferComplete='audio',
@@ -132,7 +167,7 @@ install_host()
 
 from app.plugins.localmirror115.adapters import Remote  # noqa: E402
 from app.plugins.localmirror115.config import Config  # noqa: E402
-from app.plugins.localmirror115.engine import SyncEngine  # noqa: E402
+from app.plugins.localmirror115.engine import SyncEngine, new_runtime  # noqa: E402
 from app.plugins.localmirror115.persistence import Base, Repository  # noqa: E402
 
 
@@ -340,7 +375,9 @@ class Harness:
         self.config = Config.parse(raw)
         self.repo = Repository(sessionmaker(self.db), self.config.revision, self.config.revision_b,
                                self.config.revision_c)
-        self.engine = SyncEngine(self.config, self.repo, self.remote, str(tmp_path / 'data'), self.clock)
+        self.runtime = new_runtime()  # 同一插件实例的各代引擎共用（保存配置换引擎）
+        self.engine = SyncEngine(self.config, self.repo, self.remote, str(tmp_path / 'data'), self.clock,
+                                 runtime=self.runtime)
         index_first(self.engine)
 
     def write(self, relative, data, mtime=None):

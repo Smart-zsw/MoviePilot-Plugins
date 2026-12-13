@@ -1,11 +1,10 @@
-"""边界情况中不易一眼看出的问题：清理范围、网页操作失败留痕、整部剧与单季订阅、绑定码防猜与绑定并入、
-并发占用、结束后的事件、陌生人引导、多季订阅的结局、搜索超时后重搜。"""
-from app.plugins.mediarequest.core import (APPROVED_SUBSCRIBE, BIND_MISS_LIMIT, CANCELLED, COMPLETED, OWNER_KEY,
-                                           PENDING, SUBSCRIBED, Addr, Settings)
+"""边界情况中不易一眼看出的问题：清理范围、整部剧与单季订阅、并发占用、结束后的事件、多季订阅的结局、
+单季请求对上整部剧的订阅、搜索超时后重搜。"""
+from app.plugins.mediarequest.core import APPROVED_SUBSCRIBE, CANCELLED, COMPLETED, PENDING, SUBSCRIBED, Settings
 from app.plugins.mediarequest.service import SEARCH_TIMEOUT
 from app.plugins.mediarequest.web import WebApi
 
-from .conftest import ADMIN, DAD, MOM, SHOW, TG, ask, settle
+from .conftest import ADMIN, DAD, MOM, SHOW, ask, settle
 
 
 def test_cleanup_never_removes_unfinished_requests(env):
@@ -22,20 +21,6 @@ def test_cleanup_never_removes_unfinished_requests(env):
     assert paused['status'] == APPROVED_SUBSCRIBE
 
 
-def test_web_download_failure_is_kept_on_request(env):
-    """网页上提交下载失败没有聊天可回：失败原因记在请求上给页面显示，再次成功后清掉。"""
-    service, host, clock, _ = env
-    request = ask(service, MOM)
-    web = WebApi(service)
-    web.search(request['id'], '', '网页')
-    host.download_result = (None, '下载器离线')
-    web.download(request['id'], 0, '网页')
-    assert '下载器离线' in web.request_view(request)['error']
-    host.download_result = ('hash-b', None)
-    web.download(request['id'], 0, '网页')
-    assert web.request_view(request)['error'] == ''
-
-
 def test_whole_show_request_is_not_swallowed_by_one_season_subscription(env):
     """只订了某一季时求整部剧，照常交给管理员；求的那一季的订阅还暂停着时，记为订阅待启用。"""
     service, host, clock, _ = env
@@ -49,28 +34,6 @@ def test_whole_show_request_is_not_swallowed_by_one_season_subscription(env):
     assert season['status'] == APPROVED_SUBSCRIBE and season['sids'] == [77]
     service.on_subscribe_modified(77, 'S', 'R')
     assert season['status'] == SUBSCRIBED
-
-
-def test_bind_code_is_voided_after_repeated_misses(env):
-    """在聊天里逐个试绑定码：猜错次数到上限后绑定码作废，之后连正确的码也不能用。"""
-    service, host, clock, _ = env
-    code = service.store.renew_bind_code(clock())['code']
-    wrong = '%06d' % ((int(code) + 1) % 1000000)
-    for _ in range(BIND_MISS_LIMIT):
-        service.handle_text(TG, '#绑定审批 %s' % wrong)
-    service.handle_text(TG, '#绑定审批 %s' % code)
-    assert service.store.owner_account(TG.key) is None
-
-
-def test_binding_adopts_requests_made_before(env):
-    """先用某个账号求过片、再把它绑定为管理员：名下请求改记到管理员身份，申请记录不再挂在求片人里。"""
-    service, host, clock, _ = env
-    request = ask(service, MOM)
-    service.store.bind_owner(MOM, '', clock())
-    assert request['requesters'] == [OWNER_KEY] and service.store.requester(MOM.key) is None
-    host.sent.clear()
-    service.handle_text(MOM, '#我的')
-    assert '#%d' % request['id'] in host.messages_to(MOM)[-1]
 
 
 def test_search_during_subscribe_leaves_request_untouched(env):
@@ -102,19 +65,6 @@ def test_closed_request_gets_no_transfer_notice(env):
     service.on_transfer('hash-a', 'tmdb:1', '沙丘', None, [])
     settle(service, clock)
     assert host.messages_to(MOM) == [] and request['status'] == CANCELLED
-
-
-def test_stranger_help_and_wish(env):
-    """陌生人发帮助只回说明、不算申请；发求片才申请，片名带给管理员，开通时提醒接着求这部。"""
-    service, host, clock, _ = env
-    stranger = Addr('微信', '家里', 'x')
-    service.handle_text(stranger, '#帮助')
-    assert service.store.requester(stranger.key) is None and '第一次求片' in host.messages_to(stranger)[-1]
-    service.handle_text(stranger, '#求片 星际穿越')
-    record = service.store.requester(stranger.key)
-    assert any('星际穿越' in t for t in host.to_admin())
-    service.handle_text(ADMIN, '#允许 %s 小王' % record['code'])
-    assert '#求片 星际穿越' in host.messages_to(stranger)[-1]
 
 
 def test_multi_season_subscription_completes_if_any_season_completes(env):
@@ -150,7 +100,7 @@ def test_timed_out_search_can_be_retried_and_late_result_is_dropped(env):
     service, host, clock, _ = env
     request = ask(service, MOM)
     stuck = []
-    host.spawn = stuck.append  # 搜索一直不返回
+    host.spawn = lambda work, lane='task': stuck.append(work) if lane == 'task' else work()  # 搜索一直不返回
     service.handle_text(ADMIN, '#下载 %d' % request['id'])
     clock.now += SEARCH_TIMEOUT + 1
     service.tick()

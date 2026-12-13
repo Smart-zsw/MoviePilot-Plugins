@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import.js';
-import { _ as _export_sfc, a as pluginBase, c as call, d as clone, j as unwrap } from './_plugin-vue_export-helper.js';
+import { _ as _export_sfc, a as pluginBase, c as call, d as clone, j as unwrap, Q as QUIET } from './_plugin-vue_export-helper.js';
 
 const {resolveComponent:_resolveComponent,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createElementVNode:_createElementVNode,createVNode:_createVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,withModifiers:_withModifiers} = await importShared('vue');
 
@@ -23,8 +23,10 @@ const _sfc_main = {
   props: {
   api: { type: Object, required: true },
   pluginId: { type: String, default: 'MediaRequest' },
+  // 在插件设置弹窗里时由宿主保存（emit submit）；在工作台里自己调用 MoviePilot 的保存接口
+  hostSaves: { type: Boolean, default: false },
 },
-  emits: ['saved', 'notify'],
+  emits: ['saved', 'notify', 'submit'],
   setup(__props, { emit: __emit }) {
 
 const props = __props;
@@ -53,6 +55,7 @@ const limits = computed(() =>
   }),
 );
 const loadError = ref('');
+const saveError = ref('');
 const base = computed(() => pluginBase(props.pluginId));
 
 // 读取当前设置。
@@ -66,18 +69,24 @@ async function load() {
   }
 }
 
-// 保存设置：先由插件校验并规范化，再交给 MoviePilot 的标准接口保存。
+// 保存设置：先由插件校验并规范化，再交给 MoviePilot 的标准保存接口。
 // 只有走宿主的保存，启用或停用时才会同时打开或关闭事件处理、定时任务和侧边栏入口。
 async function save() {
   saving.value = true;
   try {
     const { data } = await call(props.api, 'post', `${base.value}/config/check`, { config: clone(config.value) });
-    unwrap(await props.api.put(`plugin/${props.pluginId}`, data));
+    saveError.value = '';
+    if (props.hostSaves) {
+      config.value = data;
+      emit('submit', data);  // 宿主的设置弹窗负责保存、提示结果并刷新侧边栏
+      return
+    }
+    unwrap(await props.api.put(`plugin/${props.pluginId}`, data, QUIET));
     config.value = data;
     emit('notify', '设置已保存', 'success');
     emit('saved');
   } catch (error) {
-    emit('notify', error.message, 'error');
+    saveError.value = error.message;  // 显示在保存按钮旁，不另弹提示
   } finally {
     saving.value = false;
   }
@@ -220,6 +229,16 @@ return (_ctx, _cache) => {
                 }), 128))
               ])
             ]),
+            (saveError.value)
+              ? (_openBlock(), _createBlock(_component_VAlert, {
+                  key: 0,
+                  type: "error",
+                  variant: "tonal",
+                  density: "compact",
+                  class: "mr-form__error",
+                  text: saveError.value
+                }, null, 8, ["text"]))
+              : _createCommentVNode("", true),
             _createElementVNode("div", _hoisted_10, [
               _createVNode(_component_VBtn, {
                 type: "submit",
@@ -240,6 +259,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const SettingsForm = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-12f21394"]]);
+const SettingsForm = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-db34f492"]]);
 
 export { SettingsForm as S };

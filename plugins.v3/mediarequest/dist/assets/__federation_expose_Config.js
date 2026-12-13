@@ -2,22 +2,23 @@ import { importShared } from './__federation_fn_import.js';
 import { u as useHost } from './_plugin-vue_export-helper.js';
 import { S as SettingsForm } from './SettingsForm.js';
 
-const {createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withCtx:_withCtx,createVNode:_createVNode,unref:_unref,toDisplayString:_toDisplayString,openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
+const {createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withCtx:_withCtx,createVNode:_createVNode,unref:_unref,openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 
 
 const {onMounted} = await importShared('vue');
 
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
 
-const _sfc_main = {
+const _sfc_main = /*@__PURE__*/Object.assign({ inheritAttrs: false }, {
   __name: 'Config',
   props: {
-  initialConfig: { type: Object, default: () => ({}) },
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: 'MediaRequest' },
   hostSdk: { type: Object, default: null },
 },
-  emits: ['layout', 'close'],
+  emits: ['layout', 'close', 'save'],
   setup(__props, { emit: __emit }) {
+
 
 const props = __props;
 const emit = __emit;
@@ -31,7 +32,6 @@ return (_ctx, _cache) => {
   const _component_VBtn = _resolveComponent("VBtn");
   const _component_VCardItem = _resolveComponent("VCardItem");
   const _component_VCardText = _resolveComponent("VCardText");
-  const _component_VSnackbar = _resolveComponent("VSnackbar");
   const _component_VCard = _resolveComponent("VCard");
 
   return (_openBlock(), _createBlock(_component_VCard, null, {
@@ -66,29 +66,19 @@ return (_ctx, _cache) => {
           _createVNode(SettingsForm, {
             api: __props.api,
             "plugin-id": __props.pluginId,
-            onNotify: _unref(host).notify
+            "host-saves": "",
+            onNotify: _unref(host).notify,
+            onSubmit: _cache[1] || (_cache[1] = config => emit('save', config))
           }, null, 8, ["api", "plugin-id", "onNotify"])
         ]),
         _: 1
-      }),
-      _createVNode(_component_VSnackbar, {
-        modelValue: _unref(host).fallback.show,
-        "onUpdate:modelValue": _cache[1] || (_cache[1] = $event => ((_unref(host).fallback.show) = $event)),
-        color: _unref(host).fallback.color,
-        timeout: "3000",
-        location: "top"
-      }, {
-        default: _withCtx(() => [
-          _createTextVNode(_toDisplayString(_unref(host).fallback.text), 1)
-        ]),
-        _: 1
-      }, 8, ["modelValue", "color"])
+      })
     ]),
     _: 1
   }))
 }
 }
 
-};
+});
 
 export { _sfc_main as default };

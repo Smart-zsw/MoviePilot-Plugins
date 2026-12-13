@@ -10,10 +10,14 @@ from functools import wraps
 import copy
 import json
 import os
-import sys
 import threading
 import time
 import types
+
+try:
+    import fcntl
+except ImportError:  # 非 Linux/macOS：退回进程内的线程锁
+    fcntl = None
 
 from .adapters import (CookieDeleter, RemoteUnknown, RemoteConflict, RateLimiter, Stopped, describe,
                        tree_export_available)
@@ -26,30 +30,59 @@ from .log import (logger, fmt, where, size_text, note_label, error_detail, durat
                   MODE_LABEL, TARGET_LABEL, TARGET_PLACE)
 
 
-def _runtime():
-    """进程内共享、插件模块重载后仍保留的状态容器。"""
-    holder = sys.modules.get('_localmirror115_runtime')
-    if holder is None:
-        holder = sys.modules.setdefault('_localmirror115_runtime', types.ModuleType('_localmirror115_runtime'))
-    for name, factory in (('lock', threading.Lock), ('instances', dict), ('notifications', dict)):
-        if not hasattr(holder, name):
-            setattr(holder, name, factory())
-    return holder
+class DataLock:
+    """数据目录里的文件锁（flock）：同一数据目录下的各代引擎——包括插件重载后新实例的引擎——不会同时持有。
+    插件停止时上传无法中断，新引擎要等上一代把正在传的文件传完，不能并发上传、复制或导出目录树。
+    没有数据目录或系统不支持 flock 时只在本对象内互斥。"""
+
+    def __init__(self, path=None, legacy=None):
+        """path 为锁文件路径；legacy 是 1.0.2 放在进程级对象里的同名线程锁（从它升级时一并持有）。"""
+        self.path = Path(path) if path else None
+        self.local = legacy or threading.Lock()
+        self.fd = None
+
+    def __enter__(self):
+        """取得锁（会一直等到上一代引擎释放）。"""
+        self.local.acquire()
+        if self.path is None or fcntl is None:
+            return self
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return self  # 数据目录写不了：只在本对象内互斥
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(fd)
+            return self
+        self.fd = fd
+        return self
+
+    def __exit__(self, *exc):
+        """释放锁。"""
+        fd, self.fd = self.fd, None
+        try:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        finally:
+            self.local.release()
 
 
-def instance_state(data_path):
-    """返回按数据目录区分、跨重载保留的实例状态（工作锁、限速器、导出锁、停止时间）。
-    工作锁让重载后的新引擎等待进行中的上传而不并发；限速器保留使保存配置不会清零风控冷却。"""
-    holder = _runtime()
-    with holder.lock:
-        return holder.instances.setdefault(str(data_path), types.SimpleNamespace(
-            b_lock=threading.Lock(), c_lock=threading.Lock(), export_lock=threading.Lock(),
-            limiter=None, stopped_at=None))
-
-
-def notification_state(data_path):
-    """返回指定数据目录对应的通知状态（进程内共享，插件重载后保留）。"""
-    return _runtime().notifications.setdefault(str(data_path), new_state())
+def new_runtime(data_path=None, legacy=None):
+    """插件实例持有、各代引擎共用的运行状态：保存配置会换一个新引擎，这些要接着用。
+    工作锁（数据目录里的文件锁）让新引擎等上一代还没传完的文件，不并发上传、复制或导出目录树；
+    限速器保留使保存配置不会清零风控冷却；stopped_at 是上一代引擎停止的时间（判断短暂重启）；
+    notifications 是本轮还没发出的汇总。插件重载会换插件实例：由插件入口在停止时导出、启动时恢复（只限同一进程）。
+    legacy 是从 1.0.2 升级时它留下的进程级状态，工作锁一并持有。"""
+    base = Path(data_path) if data_path else None
+    olds = getattr(legacy, 'locks', {})
+    lock = lambda name: DataLock(base / ('.%s.lock' % name) if base else None, olds.get(name))  # noqa: E731
+    return types.SimpleNamespace(b_lock=lock('upload'), c_lock=lock('copy'), export_lock=lock('export'),
+                                 limiter=None, stopped_at=None, notifications=new_state())
 
 
 def _activity(method):
@@ -102,7 +135,9 @@ def backoff(attempts):
 
 class SyncEngine:
     """同步引擎：接收 A 的变化，稳定后分别驱动 B（115 上传/删除）和 C（非视频文件复制/删除）。"""
-    def __init__(self, config, repository, remote=None, data_path=None, clock=time.time, notifier=None):
+    UNPLANNED_SETTINGS = frozenset({'p115_cookie', 'storage_115', 'b_generation'})
+
+    def __init__(self, config, repository, remote=None, data_path=None, clock=time.time, notifier=None, runtime=None):
         """初始化引擎状态、限流器、115 快照索引和输出目录，并绑定各源根目录。"""
         self.config, self.repository = config, repository
         self.notifier = notifier or Notifier()
@@ -112,7 +147,7 @@ class SyncEngine:
         self.monotonic = time.monotonic if clock is time.time else clock
         self.clock_mark = (self.clock(), self.monotonic())
         self.clock_hold_until = 0.0
-        self.runtime = instance_state(data_path)
+        self.runtime = runtime or new_runtime(data_path)
         self.fs = ReadOnlyFilesystem(config.follow_symlinks)
         self.stop_event = threading.Event()
         self.wake = threading.Event()
@@ -200,9 +235,9 @@ class SyncEngine:
         return True
 
     def _start_watcher(self, mapping):
-        """引擎已启动且开启实时监控时，为该映射启动监控线程（已有在运行的则不重复启动）。"""
+        """引擎已启动时为该映射启动监控线程（已有在运行的则不重复启动）。"""
         current = self.watchers.get(mapping.key)
-        if (self.config.watch_enabled and self.threads and not self.stop_event.is_set()
+        if (self.threads and not self.stop_event.is_set()
                 and (current is None or not current.is_alive())):
             thread = threading.Thread(target=self._watch, args=(mapping,), daemon=True, name='localmirror115')
             self.watchers[mapping.key] = thread
@@ -1538,10 +1573,12 @@ class SyncEngine:
         """启动整理，在稳定线程上执行以保持插件启动迅速。"""
         self.notifier.touch()
         self.repository.realign()
-        settings = self.config._hash(sorted(  # 除 cookie 外的全部设置，与顺序无关
+        # 设置指纹只取与默认值不同的项：新版本加的设置项保持默认时不算配置变化。cookie 与115账号不影响计划，
+        # 换账号由账号代数让115同步记录失效（见 Config.revision_b）。
+        settings = self.config._hash(sorted(
             (f.name, sorted(v) if isinstance(v, (set, frozenset)) else v)
-            for f in dataclasses.fields(self.config) if f.name != 'p115_cookie'
-            for v in [getattr(self.config, f.name)]))
+            for f in dataclasses.fields(self.config) if f.name not in self.UNPLANNED_SETTINGS
+            for v in [getattr(self.config, f.name)] if f.default is dataclasses.MISSING or v != f.default))
         if self.scan_record.get('settings') != settings:
             logger.info('【启动】配置有变化，重新核对所有待执行的计划')
             self.repository.wake_planned()
@@ -1661,8 +1698,9 @@ class SyncEngine:
         """监控线程：实时监控映射源目录并交给 hint。网络盘与远程 FUSE 自动用轮询（跨主机的文件事件传不过来）；
         出错时性能模式先降级为轮询，之后按退避间隔自动重试，期间补一次全量扫描，不会就此停止监控。"""
         from watchfiles import watch, Change
-        polling = self.config.force_polling or is_network_fs(self.fstype.get(mapping.key))
-        if polling and not self.config.force_polling:
+        forced = self.config.watch_mode == 'compatibility'
+        polling = forced or is_network_fs(self.fstype.get(mapping.key))
+        if polling and not forced:
             logger.info(fmt('监控', '[%s] 本地目录在网络盘或远程挂载上，自动使用兼容模式（轮询）' % mapping.key,
                             '挂载类型：%s' % self.fstype.get(mapping.key)))
         failures = 0  # 轮询也出错的连续次数，决定重试等待
@@ -1726,9 +1764,6 @@ class SyncEngine:
         if self.index is not None:
             targets.append((self._indexer, ()))
             self.index_requested.set()
-        if not self.config.watch_enabled:
-            for m in self.config.mappings:
-                self.status['watchers'][m.key] = 'disabled'
         healthy = [m for m in self.config.mappings if self.fs.healthy(m.source)]
         resumed = self._resumable()
         for key in resumed:

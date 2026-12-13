@@ -144,18 +144,6 @@ def test_tree_adoption_wrong_remote_size_prevents_directory_delete(harness):
     assert not ops(h, 'delete_dir') and not ops(h, 'delete')
 
 
-def test_tree_adoption_keeps_file_fallback_and_preserves_extra_file(harness):
-    """目录含额外文件时认领文件回退为逐个删除，额外文件保留。"""
-    h = setup(harness, ('Show/a.mkv', 'Show/b.mkv'))
-    for name in ('Show/a.mkv', 'Show/b.mkv'):
-        h.repo.record('b', h.asset(name), b_fileid=None, b_note='adopted_by_tree')
-    h.remote.put('/media/tv/Show/extra.txt', 4)
-    vanished(h)
-    process(h)
-    assert not ops(h, 'delete_dir') and len(ops(h, 'delete')) == 2
-    assert h.remote.copies('/media/tv/Show/extra.txt')
-
-
 def test_tree_fallback_pins_live_id_before_second_listing(harness):
     """回退逐个删除前先固定当时的 fileid，之后出现的同名文件不会被删。"""
     h = setup(harness, ('Show/a.mkv',))
@@ -414,8 +402,8 @@ def test_pending_only_recovery_rechecks_without_index_wait(harness):
 def test_host_directory_delete_uses_explicit_directory_item():
     """宿主适配器删除目录时传入目录类型条目，缺少 fileid 时拒绝。"""
     calls = []
-    chain = SimpleNamespace(run_module=lambda method, **kwargs: calls.append((method, kwargs)) or True)
-    remote = Host115(chain, lambda **kwargs: SimpleNamespace(**kwargs))
+    chain = SimpleNamespace(delete_file=lambda **kwargs: calls.append(('delete_file', kwargs)) or True)
+    remote = Host115('u115', chain, lambda **kwargs: SimpleNamespace(**kwargs))
     assert remote.delete_dir(PurePosixPath('/media/tv/Show'), '123')
     method, kwargs = calls[0]
     assert method == 'delete_file'

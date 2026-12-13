@@ -15,6 +15,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.sdk.database import plugin_declarative_base
 
+from .adapters import Stopped
+
 Base = plugin_declarative_base()
 
 FINAL = ('deleted', 'absent', 'kept')
@@ -148,15 +150,19 @@ def _under(s, column, prefix):
 
 
 class Repository:
-    """持久化仓库：进程内唯一写入者，写操作由进程级锁串行化。"""
+    """持久化仓库：同一引擎的写操作由仓库锁串行化；插件停止后关闭，之后的读写一律中止。"""
     def __init__(self, session_factory, revision, revision_b=None, revision_c=None, engine=None):
-        """保存会话工厂与各映射的 A/B/C revision；给出 engine 时补建已有表缺少的索引。"""
+        """保存会话工厂与各映射的 A/B/C revision。给出 engine 时先建好缺少的表，再补建已有表缺少的索引：
+        MoviePilot 在 init_plugin 之后才按 get_database_models 建表，保存配置时也不建表，
+        自有库被清空或删掉后插件要能自己恢复。"""
         self.sessions = session_factory
         self.revision = revision
         self.revision_b = revision_b or revision
         self.revision_c = revision_c or revision
         self.lock = threading.RLock()
+        self.closed = False
         if engine is not None:
+            Base.metadata.create_all(engine, tables=[Asset.__table__, Pending.__table__], checkfirst=True)
             for table in (Asset.__table__, Pending.__table__):
                 for index in table.indexes:
                     index.create(engine, checkfirst=True)
@@ -177,11 +183,22 @@ class Repository:
         """返回目标（b 或 c）在该映射下的当前 revision。"""
         return (self.revision_b if target == 'b' else self.revision_c)[mapping]
 
+    def close(self):
+        """插件停止或换引擎时关闭：还没退出的工作线程（例如正在上传的文件刚传完）不能再读写数据库——
+        MoviePilot 可能已经释放甚至删除了插件的数据库；它做完的事由新引擎重新列目录核对。"""
+        self.closed = True
+
+    def _session(self):
+        """打开会话；仓库已关闭时抛出 Stopped，工作线程按“正在停止”收尾。"""
+        if self.closed:
+            raise Stopped('stopped')
+        return self.sessions()
+
     @contextmanager
     def transaction(self):
-        """在进程级锁内打开写会话：成功提交，异常回滚。"""
+        """在仓库锁内打开写会话：成功提交，异常回滚。"""
         with self.lock:
-            session = self.sessions()
+            session = self._session()
             try:
                 yield session
                 session.commit()
@@ -194,7 +211,7 @@ class Repository:
     @contextmanager
     def reading(self):
         """只读会话，不占写锁，页面与统计查询不阻塞同步线程。"""
-        session = self.sessions()
+        session = self._session()
         try:
             yield session
         finally:

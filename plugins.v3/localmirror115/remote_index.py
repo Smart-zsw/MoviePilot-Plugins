@@ -137,12 +137,12 @@ class RemoteIndex:
         return self.dir / ('%s.json.gz' % mapping.key)
 
     def _load(self, mapping):
-        """从磁盘加载快照，仅在远端根路径一致时采用；读取失败时忽略。"""
+        """从磁盘加载快照，仅在远端根路径和115账号代数都一致时采用（没记代数的旧快照是第 0 代）；读取失败时忽略。"""
         path = self._file(mapping)
         try:
             with gzip.open(path, 'rt', encoding='utf-8') as handle:
                 data = json.load(handle)
-            if data.get('remote') == str(mapping.remote):
+            if data.get('remote') == str(mapping.remote) and data.get('b_generation', 0) == self.config.b_generation:
                 self.snapshots[mapping.key] = Snapshot.from_json(data)
         except Exception:
             pass  # 文件缺失、截断或格式过旧：稍后重建，不让启动失败
@@ -154,6 +154,7 @@ class RemoteIndex:
         temp = path.with_name('.%s.%s.tmp' % (path.name, uuid.uuid4().hex))
         data = snapshot.to_json()
         data['remote'] = str(mapping.remote)
+        data['b_generation'] = self.config.b_generation
         try:
             with open(temp, 'wb') as raw:
                 # 分批写入条目：避免为 30 万以上条目生成完整的字符串副本

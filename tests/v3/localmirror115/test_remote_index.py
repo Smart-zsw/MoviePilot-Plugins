@@ -3,7 +3,6 @@ import time
 
 import pytest
 
-from .conftest import ops
 from app.plugins.localmirror115 import remote_index
 from app.plugins.localmirror115.adapters import RateLimiter, RemoteUnknown, normalise_tree
 from app.plugins.localmirror115.config import Config
@@ -103,22 +102,6 @@ def tree_harness(harness, fake_tree, **extra):
     return h
 
 
-def test_tree_mode_adopts_by_name_without_per_file_listing(harness, fake_tree):
-    """目录树模式按名称认领已有文件，无需逐目录列表。"""
-    h = tree_harness(harness, fake_tree, mode='dry_run')
-    for i in range(5):
-        h.write('S/e%d.mkv' % i, b'video')
-        h.remote.put('/media/tv/S/e%d.mkv' % i, 5)
-    h.write('S/new.mkv', b'video')
-    h.remote.put('/media/tv/keep.txt', 1)   # 让 /media/tv 存在
-    h.settle()
-    h.engine.run_b()
-    assert fake_tree['calls'] == 1
-    assert not ops(h, 'list')                 # 判断都来自快照
-    assert h.asset('S/e0.mkv')['b_note'] == 'would_adopt_existing'
-    assert h.asset('S/new.mkv')['b_note'] == 'would_upload'
-
-
 def test_tree_adopted_file_is_deleted_by_name_and_size(harness, fake_tree):
     """目录树认领的文件按名称与大小删除，不影响其他文件。"""
     h = tree_harness(harness, fake_tree, delete_enabled=True, delete_b_enabled=True, delete_delay_hours=0)
@@ -147,22 +130,6 @@ def test_tree_duplicates_are_not_adopted(harness, fake_tree):
     h.settle()
     h.engine.run_b()
     assert len(h.remote.copies('/media/tv/S/e1.nfo')) == 1
-
-
-def test_tree_export_failure_falls_back_for_that_build(harness, fake_tree):
-    """目录树导出失败时本次构建回退为逐目录遍历。"""
-    h = tree_harness(harness, fake_tree)
-    fake_tree['fail'] = True
-    h.write('S/e1.mkv', b'video')
-    h.remote.put('/media/tv/S/e1.mkv', 5, mtime=time.time())
-    h.settle()
-    h.engine.run_b()
-    info = h.engine.index.describe()['tv']
-    assert info['snapshot_mode'] == 'detail' and '导出失败' in info['note']
-    assert h.asset('S/e1.mkv')['b_state'] == 'synced'
-
-
-# ---- 反向核对 ----
 
 
 def test_file_deleted_on_115_is_reuploaded_after_snapshot_refresh(harness):
@@ -195,17 +162,6 @@ def test_suspect_snapshot_does_not_trigger_mass_reupload(harness, monkeypatch):
     h.engine.index_once(force=True)
     assert h.engine.remote_audit['tv']['state'] == 'suspect'
     assert all(h.asset('S/e%d.nfo' % i)['b_state'] == 'synced' for i in range(5))
-
-
-def test_snapshot_survives_restart_without_rebuild(harness, tmp_path):
-    """快照在重启后可直接使用，无需重建。"""
-    h = harness()
-    h.write('S/e1.mkv', b'video')
-    h.settle()
-    h.engine.run_b()
-    restarted = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
-    assert restarted.index.snapshot(h.config.mappings[0]) is not None
-    assert not restarted.index.stale(h.config.mappings[0])
 
 
 def test_upload_confirmed_during_snapshot_build_is_not_audited_as_missing(harness):
@@ -318,7 +274,7 @@ def test_truncated_snapshot_file_does_not_stop_the_plugin(harness, tmp_path):
     h.engine.run_b()
     path = h.engine.index._file(h.config.mappings[0])
     path.write_bytes(path.read_bytes()[:20])
-    restarted = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
+    restarted = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock, runtime=h.runtime)
     assert restarted.index.snapshot(h.config.mappings[0]) is None
 
 

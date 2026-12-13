@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import.js';
-import { _ as _export_sfc, t as timeAgo, p as pubTime, i as initial, s as sizeText, a as pluginBase, n as names, b as posterUrl, c as call, d as clone, u as useHost, q as qualityOptions, r as resolutionOptions, e as effectOptions, f as stylesReady, g as formatTime, h as stageMeta } from './_plugin-vue_export-helper.js';
+import { _ as _export_sfc, t as timeAgo, p as pubTime, i as initial, s as sizeText, u as useHost, a as pluginBase, n as names, b as posterUrl, Q as QUIET, c as call, d as clone, q as qualityOptions, r as resolutionOptions, e as effectOptions, f as stylesReady, g as formatTime, h as stageMeta } from './_plugin-vue_export-helper.js';
 import { S as StatusPanel, P as Pipeline } from './StatusPanel.js';
 import { S as SettingsForm } from './SettingsForm.js';
 
@@ -31,11 +31,11 @@ const _hoisted_10$3 = {
   key: 0,
   class: "mr-rowitem__meta"
 };
-const _hoisted_11$3 = {
+const _hoisted_11$2 = {
   key: 0,
   class: "mr-torrent__peers num"
 };
-const _hoisted_12$3 = { class: "mr-torrent__meta" };
+const _hoisted_12$2 = { class: "mr-torrent__meta" };
 const _hoisted_13$2 = {
   key: 0,
   class: "mr-torrent__spacer"
@@ -202,7 +202,7 @@ return (_ctx, _cache) => {
         class: _normalizeClass$2(card.value ? 'mr-torrent__dock' : 'mr-rowitem__side')
       }, [
         (!card.value)
-          ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_11$3, [
+          ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_11$2, [
               (_openBlock$5(true), _createElementBlock$5(_Fragment$4, null, _renderList$4(peers.value, ([count, arrow, color]) => {
                 return (_openBlock$5(), _createElementBlock$5("span", { key: arrow }, [
                   _createVNode$5(_component_VIcon, {
@@ -215,7 +215,7 @@ return (_ctx, _cache) => {
               }), 128))
             ]))
           : _createCommentVNode$4("", true),
-        _createElementVNode$4("div", _hoisted_12$3, [
+        _createElementVNode$4("div", _hoisted_12$2, [
           _createVNode$5(_component_VTooltip, {
             location: "top",
             disabled: !__props.entry.reasons.length
@@ -304,8 +304,6 @@ const _hoisted_10$2 = {
   key: 0,
   class: "mr-cards"
 };
-const _hoisted_11$2 = { class: "mb-1" };
-const _hoisted_12$2 = { class: "text-caption text-medium-emphasis" };
 
 const {computed: computed$3,nextTick: nextTick$1,onBeforeUnmount: onBeforeUnmount$1,reactive,ref: ref$3,watch: watch$3} = await importShared('vue');
 
@@ -318,6 +316,7 @@ const _sfc_main$4 = {
   pluginId: { type: String, default: 'MediaRequest' },
   request: { type: Object, default: null },
   schemes: { type: Array, default: () => [] },
+  hostSdk: { type: Object, default: null },
 }, {
     "modelValue": { type: Boolean, default: false },
     "modelModifiers": {},
@@ -328,6 +327,7 @@ const _sfc_main$4 = {
 const props = __props;
 const open = _useModel$1(__props, "modelValue");
 const emit = __emit;
+const host = useHost(props);
 
 const base = computed$3(() => pluginBase(props.pluginId));
 const state = ref$3({ state: '' });
@@ -336,7 +336,6 @@ const keyword = ref$3('');
 const schemeId = ref$3('');
 const showDropped = ref$3(false);
 const busy = ref$3(false);
-const confirmEntry = ref$3(null);
 const matched = ref$3(null);  // 关键词筛选命中的资源序号（Set）；没写关键词时为 null
 let pollTimer = null;
 let filterTimer = null;
@@ -432,8 +431,8 @@ async function loadIcons(entries) {
   const found = await Promise.all(
     ids.map(id =>
       props.api
-        .get(`site/icon/${id}`)
-        .then(res => res?.icon ?? res?.data?.icon ?? '')
+        .get(`site/icon/${id}`, QUIET)  // 没有图标的站点会返回失败，显示站点首字即可
+        .then(res => res?.data?.icon || '')
         .catch(() => ''),
     ),
   );
@@ -465,7 +464,9 @@ watch$3(sentinel, element => {
 
 // 读取搜索状态与结果；还在搜索时每 2 秒再查一次。
 // 每次读取编号，只采用最后一次发出的结果：快速换方案、重新搜索或关掉再打开别的请求时，晚到的旧结果不会覆盖新的。
+// 轮询出错只提示第一次；请求本身不成立（找不到、插件停用等 4xx）时不再轮询。
 let loadSeq = 0;
+let loadFailed = false;
 async function load() {
   if (!props.request) return
   const seq = ++loadSeq;
@@ -480,9 +481,12 @@ async function load() {
       if (keyword.value) loadMatches();
       if (showDropped.value) loadDropped();
     }
+    loadFailed = false;
   } catch (error) {
     if (seq !== loadSeq) return
-    emit('notify', error.message, 'error');
+    if (!loadFailed) emit('notify', error.message, 'error');
+    loadFailed = true;
+    if (error.response) return  // 插件明确拒绝（停用了、请求不存在等）就不再轮询；连不上时稍后再试
   }
   clearTimeout(pollTimer);
   if (open.value && state.value.state === 'searching') pollTimer = setTimeout(load, 2000);
@@ -549,9 +553,17 @@ async function changeScheme(value) {
   }
 }
 
-async function download() {
-  const entry = confirmEntry.value;
-  confirmEntry.value = null;
+// 点了一条资源：确认后下载
+async function pick(entry) {
+  const r = entry.resource;
+  const yes = await host.confirm({
+    type: 'info', title: '下载这个资源？', confirmText: '下载',
+    content: `【${r.site}】${r.title}\n${sizeText(r.size)}，做种 ${r.seeders || 0}；将以求片人的名义下载，入库后按通知设置通知求片人。`,
+  });
+  if (yes) download(entry);
+}
+
+async function download(entry) {
   busy.value = true;
   try {
     const { message } = await call(props.api, 'post', `${base.value}/download`, { rid: props.request.id, index: entry.index });
@@ -605,12 +617,11 @@ return (_ctx, _cache) => {
   const _component_VChipGroup = _resolveComponent$3("VChipGroup");
   const _component_VCardText = _resolveComponent$3("VCardText");
   const _component_VBtnToggle = _resolveComponent$3("VBtnToggle");
-  const _component_VCardActions = _resolveComponent$3("VCardActions");
   const _component_VDialog = _resolveComponent$3("VDialog");
 
   return (_openBlock$4(), _createBlock$3(_component_VDialog, {
     modelValue: open.value,
-    "onUpdate:modelValue": _cache[7] || (_cache[7] = $event => ((open).value = $event)),
+    "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => ((open).value = $event)),
     "max-width": "90rem",
     scrollable: "",
     fullscreen: _ctx.$vuetify.display.smAndDown
@@ -741,7 +752,7 @@ return (_ctx, _cache) => {
                                 size: "40",
                                 width: "4"
                               }),
-                              _cache[8] || (_cache[8] = _createElementVNode$3("div", null, [
+                              _cache[6] || (_cache[6] = _createElementVNode$3("div", null, [
                                 _createElementVNode$3("div", { class: "font-weight-medium" }, "正在搜索各站点"),
                                 _createElementVNode$3("div", { class: "text-caption text-medium-emphasis" }, "资源多时需要半分钟左右")
                               ], -1))
@@ -823,7 +834,7 @@ return (_ctx, _cache) => {
                                     ]),
                                     _: 1
                                   }),
-                                  _cache[11] || (_cache[11] = _createElementVNode$3("span", { class: "mr-filter__divider" }, null, -1)),
+                                  _cache[9] || (_cache[9] = _createElementVNode$3("span", { class: "mr-filter__divider" }, null, -1)),
                                   _createElementVNode$3("div", _hoisted_4$3, [
                                     (_openBlock$4(), _createElementBlock$4(_Fragment$3, null, _renderList$3(dimensions, (d) => {
                                       return (_openBlock$4(), _createElementBlock$4(_Fragment$3, {
@@ -872,7 +883,7 @@ return (_ctx, _cache) => {
                                                         color: "primary",
                                                         onClick: $event => (picked[d.key] = [...options.value[d.key]])
                                                       }, {
-                                                        default: _withCtx$3(() => [...(_cache[9] || (_cache[9] = [
+                                                        default: _withCtx$3(() => [...(_cache[7] || (_cache[7] = [
                                                           _createTextVNode$3("全选", -1)
                                                         ]))]),
                                                         _: 1
@@ -883,7 +894,7 @@ return (_ctx, _cache) => {
                                                         color: "error",
                                                         onClick: $event => (picked[d.key] = [])
                                                       }, {
-                                                        default: _withCtx$3(() => [...(_cache[10] || (_cache[10] = [
+                                                        default: _withCtx$3(() => [...(_cache[8] || (_cache[8] = [
                                                           _createTextVNode$3("清除", -1)
                                                         ]))]),
                                                         _: 1
@@ -987,7 +998,7 @@ return (_ctx, _cache) => {
                                         "prepend-icon": "mdi-close-circle-outline",
                                         onClick: clearPicked
                                       }, {
-                                        default: _withCtx$3(() => [...(_cache[12] || (_cache[12] = [
+                                        default: _withCtx$3(() => [...(_cache[10] || (_cache[10] = [
                                           _createTextVNode$3("清除筛选", -1)
                                         ]))]),
                                         _: 1
@@ -1004,7 +1015,7 @@ return (_ctx, _cache) => {
                                     icon: pickedCount.value ? 'mdi-filter-off-outline' : 'mdi-database-search-outline',
                                     size: "40"
                                   }, null, 8, ["icon"]),
-                                  _cache[14] || (_cache[14] = _createElementVNode$3("div", null, "没有符合条件的资源", -1)),
+                                  _cache[12] || (_cache[12] = _createElementVNode$3("div", null, "没有符合条件的资源", -1)),
                                   (pickedCount.value)
                                     ? (_openBlock$4(), _createBlock$3(_component_VBtn, {
                                         key: 0,
@@ -1013,7 +1024,7 @@ return (_ctx, _cache) => {
                                         size: "small",
                                         onClick: clearPicked
                                       }, {
-                                        default: _withCtx$3(() => [...(_cache[13] || (_cache[13] = [
+                                        default: _withCtx$3(() => [...(_cache[11] || (_cache[11] = [
                                           _createTextVNode$3("清除筛选", -1)
                                         ]))]),
                                         _: 1
@@ -1030,7 +1041,7 @@ return (_ctx, _cache) => {
                                             layout: "card",
                                             icon: siteIcon(e.resource.site_id),
                                             disabled: busy.value,
-                                            onPick: $event => (confirmEntry.value = e)
+                                            onPick: $event => (pick(e))
                                           }, null, 8, ["entry", "icon", "disabled", "onPick"]))
                                         }), 128))
                                       ]))
@@ -1047,7 +1058,7 @@ return (_ctx, _cache) => {
                                               layout: "row",
                                               icon: siteIcon(e.resource.site_id),
                                               disabled: busy.value,
-                                              onPick: $event => (confirmEntry.value = e)
+                                              onPick: $event => (pick(e))
                                             }, null, 8, ["entry", "icon", "disabled", "onPick"]))
                                           }), 128))
                                         ]),
@@ -1069,57 +1080,7 @@ return (_ctx, _cache) => {
             ]),
             _: 1
           }))
-        : _createCommentVNode$3("", true),
-      _createVNode$4(_component_VDialog, {
-        "model-value": !!confirmEntry.value,
-        "max-width": "36rem",
-        "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => (confirmEntry.value = null))
-      }, {
-        default: _withCtx$3(() => [
-          (confirmEntry.value)
-            ? (_openBlock$4(), _createBlock$3(_component_VCard, {
-                key: 0,
-                title: "下载这个资源？"
-              }, {
-                default: _withCtx$3(() => [
-                  _createVNode$4(_component_VCardText, null, {
-                    default: _withCtx$3(() => [
-                      _createElementVNode$3("div", _hoisted_11$2, "【" + _toDisplayString$3(confirmEntry.value.resource.site) + "】" + _toDisplayString$3(confirmEntry.value.resource.title), 1),
-                      _createElementVNode$3("div", _hoisted_12$2, _toDisplayString$3(_unref$3(sizeText)(confirmEntry.value.resource.size)) + "，做种 " + _toDisplayString$3(confirmEntry.value.resource.seeders) + "；将以求片人的名义下载，入库后按通知设置通知求片人。 ", 1)
-                    ]),
-                    _: 1
-                  }),
-                  _createVNode$4(_component_VCardActions, null, {
-                    default: _withCtx$3(() => [
-                      _createVNode$4(_component_VSpacer),
-                      _createVNode$4(_component_VBtn, {
-                        onClick: _cache[5] || (_cache[5] = $event => (confirmEntry.value = null))
-                      }, {
-                        default: _withCtx$3(() => [...(_cache[15] || (_cache[15] = [
-                          _createTextVNode$3("取消", -1)
-                        ]))]),
-                        _: 1
-                      }),
-                      _createVNode$4(_component_VBtn, {
-                        color: "primary",
-                        variant: "flat",
-                        onClick: download
-                      }, {
-                        default: _withCtx$3(() => [...(_cache[16] || (_cache[16] = [
-                          _createTextVNode$3("下载", -1)
-                        ]))]),
-                        _: 1
-                      })
-                    ]),
-                    _: 1
-                  })
-                ]),
-                _: 1
-              }))
-            : _createCommentVNode$3("", true)
-        ]),
-        _: 1
-      }, 8, ["model-value"])
+        : _createCommentVNode$3("", true)
     ]),
     _: 1
   }, 8, ["modelValue", "fullscreen"]))
@@ -1127,7 +1088,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const ResourceDialog = /*#__PURE__*/_export_sfc(_sfc_main$4, [['__scopeId',"data-v-e497efbf"]]);
+const ResourceDialog = /*#__PURE__*/_export_sfc(_sfc_main$4, [['__scopeId',"data-v-242773d8"]]);
 
 const {resolveComponent:_resolveComponent$2,openBlock:_openBlock$3,createBlock:_createBlock$2,createCommentVNode:_createCommentVNode$2,renderList:_renderList$2,Fragment:_Fragment$2,createElementBlock:_createElementBlock$3,toDisplayString:_toDisplayString$2,createElementVNode:_createElementVNode$2,createTextVNode:_createTextVNode$2,normalizeClass:_normalizeClass$1,mergeProps:_mergeProps,withCtx:_withCtx$2,createVNode:_createVNode$3,unref:_unref$2} = await importShared('vue');
 
@@ -2217,13 +2178,13 @@ async function loadOptions() {
   optionsLoaded = true;
   const fetch = async url => {
     try {
-      const result = await props.api.get(url);
-      return Array.isArray(result) ? result : result?.data || []
+      const result = await props.api.get(url, QUIET);  // 这两个接口直接返回列表
+      return Array.isArray(result) ? result : []
     } catch {
       return []
     }
   };
-  const [siteList, clients, dirs] = await Promise.all([fetch('site/'), fetch('download/clients'), host.downloadPaths(props.api).catch(() => [])]);
+  const [siteList, clients, dirs] = await Promise.all([fetch('site/'), fetch('download/clients'), host.downloadPaths().catch(() => [])]);
   sites.value = siteList.filter(s => s.is_active !== false).map(s => ({ title: s.name, value: s.id }));
   downloaders.value = [{ title: '默认', value: '' }, ...clients.map(c => ({ title: c.name, value: c.name }))];
   paths.value = [...new Set(dirs)].map(path => ({ title: path, value: path }));
@@ -2611,7 +2572,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const SubscribeDialog = /*#__PURE__*/_export_sfc(_sfc_main$2, [['__scopeId',"data-v-3ad48ee1"]]);
+const SubscribeDialog = /*#__PURE__*/_export_sfc(_sfc_main$2, [['__scopeId',"data-v-34a526ec"]]);
 
 const {resolveComponent:_resolveComponent,openBlock:_openBlock$1,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createVNode:_createVNode$1,createElementVNode:_createElementVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock$1,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,unref:_unref,normalizeClass:_normalizeClass,normalizeStyle:_normalizeStyle,withKeys:_withKeys} = await importShared('vue');
 
@@ -2809,7 +2770,7 @@ function refresh() {
 // 订阅对话框需要 MoviePilot 的规则组，读取一次即可。
 async function loadRuleGroups() {
   try {
-    ruleGroups.value = (await call(props.api, 'get', `${base.value}/schemes`, { only: 'rule_groups' })).data.rule_groups || [];
+    ruleGroups.value = (await call(props.api, 'get', `${base.value}/rule_groups`)).data || [];
   } catch {
     ruleGroups.value = [];
   }
@@ -3001,7 +2962,6 @@ return (_ctx, _cache) => {
   const _component_VSwitch = _resolveComponent("VSwitch");
   const _component_VCol = _resolveComponent("VCol");
   const _component_VRow = _resolveComponent("VRow");
-  const _component_VSnackbar = _resolveComponent("VSnackbar");
 
   return (!styled.value)
     ? (_openBlock$1(), _createBlock(_component_VSkeletonLoader, {
@@ -3016,7 +2976,7 @@ return (_ctx, _cache) => {
               color: "primary",
               size: "22"
             }),
-            _cache[21] || (_cache[21] = _createElementVNode("h2", null, "求片审批", -1))
+            _cache[20] || (_cache[20] = _createElementVNode("h2", null, "求片审批", -1))
           ]),
           _createVNode$1(_component_VTabs, {
             modelValue: tab.value,
@@ -3132,7 +3092,7 @@ return (_ctx, _cache) => {
                               size: "small",
                               onClick: _cache[3] || (_cache[3] = $event => {stage.value = ''; keyword.value = '';})
                             }, {
-                              default: _withCtx(() => [...(_cache[22] || (_cache[22] = [
+                              default: _withCtx(() => [...(_cache[21] || (_cache[21] = [
                                 _createTextVNode("显示全部", -1)
                               ]))]),
                               _: 1
@@ -3150,7 +3110,7 @@ return (_ctx, _cache) => {
                               : (_openBlock$1(), _createElementBlock$1("p", _hoisted_8, "没有符合条件的请求。"))
                           ]))
                         : (_openBlock$1(), _createElementBlock$1("div", _hoisted_9, [
-                            _cache[27] || (_cache[27] = _createElementVNode("div", {
+                            _cache[26] || (_cache[26] = _createElementVNode("div", {
                               class: "mr-table__head",
                               "aria-hidden": "true"
                             }, [
@@ -3228,7 +3188,7 @@ return (_ctx, _cache) => {
                                                 key: step,
                                                 title: step,
                                                 class: _normalizeClass({ 'is-done': i < stepOf(request.stage), 'is-current': i === stepOf(request.stage) })
-                                              }, [...(_cache[23] || (_cache[23] = [
+                                              }, [...(_cache[22] || (_cache[22] = [
                                                 _createElementVNode("span", { class: "mr-track__dot" }, null, -1)
                                               ]))], 10, _hoisted_24)
                                             }), 64))
@@ -3291,7 +3251,7 @@ return (_ctx, _cache) => {
                                           "prepend-icon": "mdi-rss",
                                           onClick: $event => (openSubscribe(request))
                                         }, {
-                                          default: _withCtx(() => [...(_cache[24] || (_cache[24] = [
+                                          default: _withCtx(() => [...(_cache[23] || (_cache[23] = [
                                             _createTextVNode("订阅", -1)
                                           ]))]),
                                           _: 1
@@ -3305,7 +3265,7 @@ return (_ctx, _cache) => {
                                           color: "error",
                                           onClick: $event => (askReject(request))
                                         }, {
-                                          default: _withCtx(() => [...(_cache[25] || (_cache[25] = [
+                                          default: _withCtx(() => [...(_cache[24] || (_cache[24] = [
                                             _createTextVNode("拒绝", -1)
                                           ]))]),
                                           _: 1
@@ -3318,7 +3278,7 @@ return (_ctx, _cache) => {
                                           size: "small",
                                           onClick: $event => (askClose(request))
                                         }, {
-                                          default: _withCtx(() => [...(_cache[26] || (_cache[26] = [
+                                          default: _withCtx(() => [...(_cache[25] || (_cache[25] = [
                                             _createTextVNode("结束跟踪", -1)
                                           ]))]),
                                           _: 1
@@ -3373,7 +3333,7 @@ return (_ctx, _cache) => {
                       : (settingsView.value === 'owner' && overview.value)
                         ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 1 }, [
                             _createElementVNode("header", _hoisted_38, [
-                              _cache[28] || (_cache[28] = _createElementVNode("div", null, [
+                              _cache[27] || (_cache[27] = _createElementVNode("div", null, [
                                 _createElementVNode("h3", null, "管理员"),
                                 _createElementVNode("p", null, " 新求片和求片权限申请作为“插件”类消息发出，由 MoviePilot 按各渠道勾选的消息类型发给你，不需要在这里设置。 想在某个渠道里直接回指令处理，就把你在那个渠道的聊天账号绑定一次；各渠道和这个页面共用同一份处理进度。 ")
                               ], -1)),
@@ -3431,7 +3391,7 @@ return (_ctx, _cache) => {
                               class: "mt-3",
                               onClick: _cache[5] || (_cache[5] = $event => (bindOpen.value = true))
                             }, {
-                              default: _withCtx(() => [...(_cache[29] || (_cache[29] = [
+                              default: _withCtx(() => [...(_cache[28] || (_cache[28] = [
                                 _createTextVNode("绑定聊天账号", -1)
                               ]))]),
                               _: 1
@@ -3442,7 +3402,7 @@ return (_ctx, _cache) => {
                               _createElementVNode("header", _hoisted_43, [
                                 _createElementVNode("div", null, [
                                   _createElementVNode("h3", null, [
-                                    _cache[30] || (_cache[30] = _createTextVNode("求片人 ", -1)),
+                                    _cache[29] || (_cache[29] = _createTextVNode("求片人 ", -1)),
                                     _createElementVNode("span", _hoisted_44, _toDisplayString(overview.value.requesters.length), 1)
                                   ]),
                                   _createElementVNode("p", null, "陌生人第一次发“" + _toDisplayString(overview.value.prefix) + "求片”会出现在这里等你允许，也可以在机器人里回“" + _toDisplayString(overview.value.prefix) + "允许 R编号 备注名”。", 1)
@@ -3496,7 +3456,7 @@ return (_ctx, _cache) => {
                                                   size: "small",
                                                   onClick: $event => (askAllow(person))
                                                 }, {
-                                                  default: _withCtx(() => [...(_cache[31] || (_cache[31] = [
+                                                  default: _withCtx(() => [...(_cache[30] || (_cache[30] = [
                                                     _createTextVNode("允许", -1)
                                                   ]))]),
                                                   _: 1
@@ -3507,7 +3467,7 @@ return (_ctx, _cache) => {
                                                   size: "small",
                                                   onClick: $event => (act('requester', { key: person.key, action: 'block' }))
                                                 }, {
-                                                  default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
+                                                  default: _withCtx(() => [...(_cache[31] || (_cache[31] = [
                                                     _createTextVNode("拒绝", -1)
                                                   ]))]),
                                                   _: 1
@@ -3521,7 +3481,7 @@ return (_ctx, _cache) => {
                                                       size: "small",
                                                       onClick: $event => (askAllow(person))
                                                     }, {
-                                                      default: _withCtx(() => [...(_cache[33] || (_cache[33] = [
+                                                      default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
                                                         _createTextVNode("改为允许", -1)
                                                       ]))]),
                                                       _: 1
@@ -3573,11 +3533,12 @@ return (_ctx, _cache) => {
           "onUpdate:modelValue": _cache[8] || (_cache[8] = $event => ((resourceOpen).value = $event)),
           api: __props.api,
           "plugin-id": __props.pluginId,
+          "host-sdk": __props.hostSdk,
           request: target.value,
           schemes: overview.value?.schemes || [],
           onNotify: _unref(notify),
           onChanged: _cache[9] || (_cache[9] = $event => (load(true)))
-        }, null, 8, ["modelValue", "api", "plugin-id", "request", "schemes", "onNotify"]),
+        }, null, 8, ["modelValue", "api", "plugin-id", "host-sdk", "request", "schemes", "onNotify"]),
         _createVNode$1(SubscribeDialog, {
           modelValue: subscribeOpen.value,
           "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => ((subscribeOpen).value = $event)),
@@ -3624,7 +3585,7 @@ return (_ctx, _cache) => {
                       default: _withCtx(() => [
                         _createVNode$1(_component_VSpacer),
                         _createVNode$1(_component_VBtn, { onClick: closeAsk }, {
-                          default: _withCtx(() => [...(_cache[34] || (_cache[34] = [
+                          default: _withCtx(() => [...(_cache[33] || (_cache[33] = [
                             _createTextVNode("取消", -1)
                           ]))]),
                           _: 1
@@ -3670,7 +3631,7 @@ return (_ctx, _cache) => {
                           label: "备注名",
                           class: "mb-2"
                         }, null, 8, ["modelValue"]),
-                        _cache[35] || (_cache[35] = _createElementVNode("div", { class: "text-subtitle-2 mb-1" }, "通知开关", -1)),
+                        _cache[34] || (_cache[34] = _createElementVNode("div", { class: "text-subtitle-2 mb-1" }, "通知开关", -1)),
                         _createVNode$1(_component_VRow, { dense: "" }, {
                           default: _withCtx(() => [
                             (_openBlock$1(true), _createElementBlock$1(_Fragment, null, _renderList(noticeTypes.value, (label, key) => {
@@ -3704,7 +3665,7 @@ return (_ctx, _cache) => {
                         _createVNode$1(_component_VBtn, {
                           onClick: _cache[14] || (_cache[14] = $event => (personEdit.value = null))
                         }, {
-                          default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
+                          default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
                             _createTextVNode("取消", -1)
                           ]))]),
                           _: 1
@@ -3714,7 +3675,7 @@ return (_ctx, _cache) => {
                           variant: "flat",
                           onClick: savePerson
                         }, {
-                          default: _withCtx(() => [...(_cache[37] || (_cache[37] = [
+                          default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
                             _createTextVNode("保存", -1)
                           ]))]),
                           _: 1
@@ -3754,7 +3715,7 @@ return (_ctx, _cache) => {
                           : (!overview.value.bind.code)
                             ? (_openBlock$1(), _createElementBlock$1("p", _hoisted_52, "正在生成绑定码……"))
                             : (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 2 }, [
-                                _cache[38] || (_cache[38] = _createElementVNode("p", { class: "mb-3" }, "用你自己的聊天账号，在要绑定的渠道里私聊机器人发送下面这句话（名字可以改）：", -1)),
+                                _cache[37] || (_cache[37] = _createElementVNode("p", { class: "mb-3" }, "用你自己的聊天账号，在要绑定的渠道里私聊机器人发送下面这句话（名字可以改）：", -1)),
                                 _createElementVNode("div", _hoisted_53, [
                                   _createElementVNode("code", null, _toDisplayString(overview.value.bind.command), 1),
                                   _createVNode$1(_component_VBtn, {
@@ -3777,7 +3738,7 @@ return (_ctx, _cache) => {
                           "prepend-icon": "mdi-refresh",
                           onClick: _cache[17] || (_cache[17] = $event => (act('bind', {})))
                         }, {
-                          default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
+                          default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
                             _createTextVNode("换个绑定码", -1)
                           ]))]),
                           _: 1
@@ -3788,7 +3749,7 @@ return (_ctx, _cache) => {
                           variant: "flat",
                           onClick: _cache[18] || (_cache[18] = $event => (bindOpen.value = false))
                         }, {
-                          default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
+                          default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
                             _createTextVNode("完成", -1)
                           ]))]),
                           _: 1
@@ -3802,33 +3763,22 @@ return (_ctx, _cache) => {
               : _createCommentVNode("", true)
           ]),
           _: 1
-        }, 8, ["modelValue"]),
-        _createVNode$1(_component_VSnackbar, {
-          modelValue: _unref(host).fallback.show,
-          "onUpdate:modelValue": _cache[20] || (_cache[20] = $event => ((_unref(host).fallback.show) = $event)),
-          color: _unref(host).fallback.color,
-          timeout: "3000",
-          location: "top"
-        }, {
-          default: _withCtx(() => [
-            _createTextVNode(_toDisplayString(_unref(host).fallback.text), 1)
-          ]),
-          _: 1
-        }, 8, ["modelValue", "color"])
+        }, 8, ["modelValue"])
       ]))
 }
 }
 
 };
-const Workbench = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-db01db1a"]]);
+const Workbench = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-fda3cb34"]]);
 
 const {createVNode:_createVNode,openBlock:_openBlock,createElementBlock:_createElementBlock} = await importShared('vue');
 
 
 const _hoisted_1 = { class: "pa-4 pa-md-6" };
 
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
 
-const _sfc_main = {
+const _sfc_main = /*@__PURE__*/Object.assign({ inheritAttrs: false }, {
   __name: 'AppPage',
   props: {
   api: { type: Object, default: () => ({}) },
@@ -3837,6 +3787,7 @@ const _sfc_main = {
   hostSdk: { type: Object, default: null },
 },
   setup(__props) {
+
 
 
 
@@ -3851,6 +3802,6 @@ return (_ctx, _cache) => {
 }
 }
 
-};
+});
 
 export { _sfc_main as default };

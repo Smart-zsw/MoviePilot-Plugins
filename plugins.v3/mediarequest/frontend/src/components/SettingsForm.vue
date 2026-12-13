@@ -1,12 +1,14 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { call, clone, pluginBase, unwrap } from '../utils'
+import { QUIET, call, clone, pluginBase, unwrap } from '../utils'
 
 const props = defineProps({
   api: { type: Object, required: true },
   pluginId: { type: String, default: 'MediaRequest' },
+  // 在插件设置弹窗里时由宿主保存（emit submit）；在工作台里自己调用 MoviePilot 的保存接口
+  hostSaves: { type: Boolean, default: false },
 })
-const emit = defineEmits(['saved', 'notify'])
+const emit = defineEmits(['saved', 'notify', 'submit'])
 
 const strangerItems = [
   { title: '可以申请求片权限', value: 'apply' },
@@ -31,6 +33,7 @@ const limits = computed(() =>
   }),
 )
 const loadError = ref('')
+const saveError = ref('')
 const base = computed(() => pluginBase(props.pluginId))
 
 // 读取当前设置。
@@ -44,18 +47,24 @@ async function load() {
   }
 }
 
-// 保存设置：先由插件校验并规范化，再交给 MoviePilot 的标准接口保存。
+// 保存设置：先由插件校验并规范化，再交给 MoviePilot 的标准保存接口。
 // 只有走宿主的保存，启用或停用时才会同时打开或关闭事件处理、定时任务和侧边栏入口。
 async function save() {
   saving.value = true
   try {
     const { data } = await call(props.api, 'post', `${base.value}/config/check`, { config: clone(config.value) })
-    unwrap(await props.api.put(`plugin/${props.pluginId}`, data))
+    saveError.value = ''
+    if (props.hostSaves) {
+      config.value = data
+      emit('submit', data)  // 宿主的设置弹窗负责保存、提示结果并刷新侧边栏
+      return
+    }
+    unwrap(await props.api.put(`plugin/${props.pluginId}`, data, QUIET))
     config.value = data
     emit('notify', '设置已保存', 'success')
     emit('saved')
   } catch (error) {
-    emit('notify', error.message, 'error')
+    saveError.value = error.message  // 显示在保存按钮旁，不另弹提示
   } finally {
     saving.value = false
   }
@@ -107,6 +116,7 @@ onMounted(load)
       </div>
     </section>
 
+    <VAlert v-if="saveError" type="error" variant="tonal" density="compact" class="mr-form__error" :text="saveError" />
     <div class="mr-form__actions">
       <VBtn type="submit" color="primary" :loading="saving" prepend-icon="mdi-content-save">保存设置</VBtn>
     </div>
@@ -122,6 +132,7 @@ onMounted(load)
   gap: 24px 40px;
 }
 .mr-group--wide,
+.mr-form__error,
 .mr-form__actions {
   grid-column: 1 / -1;
 }

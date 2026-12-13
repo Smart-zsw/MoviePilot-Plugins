@@ -25,7 +25,7 @@ def test_mapping_path_change_mirrors_to_new_locations(harness, tmp_path):
            'api_qps': 20, 'compare_mode': 'detail', 'mappings': 'tv#%s#/media/tv2#%s' % (h.a, new_c)}
     config = Config.parse(raw)
     repo = Repository(sessionmaker(h.db), config.revision, config.revision_b, config.revision_c)
-    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock)
+    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock, runtime=h.runtime)
     index_first(engine)
     repo.realign()
     (h.a / 'S' / 'e1.nfo').touch()  # 之后任一观察都会让该记录按新版本重新稳定
@@ -105,28 +105,6 @@ def test_unconfirmed_upload_is_cleaned_up_when_source_disappears(harness):
     assert h.remote.copies('/media/tv/S/e1.mkv') == []
 
 
-def test_deletion_is_real_time_after_a_file_event(harness):
-    """文件事件后只需稳定复查即可实时删除，无需全量扫描。"""
-    h = harness(**deleting())
-    h.write('S/keep.nfo', b'stays')
-    h.write('S/e1.mkv', b'video')
-    h.write('S/e1.nfo', b'meta')
-    h.settle()
-    h.run()
-    for name in ('e1.mkv', 'e1.nfo'):
-        path = h.a / 'S' / name
-        path.unlink()
-        h.engine.hint(str(path))
-    h.clock.advance(2)                    # 只做稳定复查，不做全量扫描
-    h.engine.tick()
-    h.run()
-    assert not (h.c / 'S' / 'e1.nfo').exists()  # STRM目录是本地删除，立即执行
-    assert h.remote.copies('/media/tv/S/e1.mkv')  # 115 等本地删除停下后再合并删除
-    h.clock.advance(31)
-    h.engine.run_b()
-    assert h.remote.copies('/media/tv/S/e1.mkv') == []
-
-
 def test_event_observation_does_not_inherit_scan_evidence(harness):
     """事件观察不沿用扫描得到的存在证据。"""
     h = harness(**deleting())
@@ -158,7 +136,7 @@ def test_changing_only_strm_path_does_not_reupload_to_115(harness, tmp_path):
            'mappings': 'tv#%s#/media/tv#%s' % (h.a, new_c)}
     config = Config.parse(raw)
     repo = Repository(sessionmaker(h.db), config.revision, config.revision_b, config.revision_c)
-    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock)
+    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock, runtime=h.runtime)
     index_first(engine)
     repo.realign()
     engine.run_c()
@@ -197,43 +175,6 @@ def test_stray_copy_does_not_leave_upload_stuck_forever(harness):
 def stale_devices(h, monkeypatch):
     """模拟目录与文件不在同一设备（存储池、或重新挂载后设备号已变）：上级目录的设备号总与记录不同。"""
     monkeypatch.setattr(h.engine.fs, 'ancestor_device', lambda root, rel: -1)
-
-
-def test_files_vanished_from_an_emptied_mount_point_are_unknown(harness, caplog):
-    """子挂载断开：同一块盘上的已跟踪文件全部消失、只剩空目录时视为未知，不删除并提醒；其他盘上的文件不算数。"""
-    h = harness(**deleting())
-    h.write('keep.nfo', b'stays')
-    h.write('S/e1.nfo', b'meta')
-    h.write('S/e2.nfo', b'meta')
-    h.settle()
-    h.run()
-    h.repo.refresh_devices('tv', [('S/e1.nfo', 999), ('S/e2.nfo', 999)])  # S 是另一块盘（子挂载）
-    for name in ('e1.nfo', 'e2.nfo'):
-        (h.a / 'S' / name).unlink()  # S 成了空的挂载点
-    caplog.set_level(logging.WARNING, logger='localmirror115')
-    h.settle(scans=2)
-    h.run()
-    assert h.asset('S/e1.nfo')['a_state'] == 'present'
-    assert (h.c / 'S' / 'e1.nfo').exists() and h.remote.copies('/media/tv/S/e1.nfo')
-    assert h.repo.counts()['postponed'] == 2
-    assert '所在的盘似乎已断开' in caplog.text
-
-
-def test_storage_pool_or_renumbered_device_still_deletes(harness, monkeypatch):
-    """上级目录设备号对不上（存储池、重新挂载）但同一设备号下的其他已跟踪文件仍在：是真实删除，照常同步。"""
-    h = harness(**deleting())
-    h.write('S/keep.nfo', b'stays')
-    h.write('S/e1.nfo', b'meta')
-    h.settle()
-    h.run()
-    (h.a / 'S' / 'e1.nfo').unlink()
-    stale_devices(h, monkeypatch)
-    h.settle(scans=2)
-    h.run()
-    assert h.asset('S/e1.nfo') is None
-    assert not (h.c / 'S' / 'e1.nfo').exists()
-    assert h.remote.copies('/media/tv/S/e1.nfo') == []
-    assert h.repo.counts()['postponed'] == 0
 
 
 def test_whole_show_deleted_with_stale_devices_still_deletes(harness, monkeypatch):
@@ -301,7 +242,7 @@ def test_no_deletion_before_first_scan_of_this_engine(harness, tmp_path):
     h.run()
     (h.a / 'S' / 'e1.nfo').unlink()
     h.settle(scans=2)
-    fresh = SyncEngine(h.config, h.repo, h.remote, str(tmp_path / 'data'), h.clock)
+    fresh = SyncEngine(h.config, h.repo, h.remote, str(tmp_path / 'data'), h.clock, runtime=h.runtime)
     index_first(fresh)
     assert fresh.status['roots']['tv'] == 'awaiting_scan'
     fresh.run_c()

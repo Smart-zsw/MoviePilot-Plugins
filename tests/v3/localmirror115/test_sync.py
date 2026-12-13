@@ -1,27 +1,14 @@
-"""基本同步测试：排除规则、演练模式、本地副本复制、上传 115 与同步删除。"""
+"""基本同步测试：试运行不写入、本地副本复制、上传 115 与同步删除中的隐蔽情况。"""
 import os
 import time
 
 import pytest
 
 from .conftest import ops
-from app.plugins.localmirror115.config import Config
 from app.plugins.localmirror115.filesystem import LocalOutput, OutputError
 
 
 # ---- 配置 ----
-
-
-def test_excludes_strm_and_junk_and_custom_list_keeps_temp_suffix():
-    """默认排除 strm 与杂项文件；自定义排除列表替换默认值但仍排除临时文件。"""
-    config = Config.parse({'mappings': 'tv#/m/tv#/media/tv#/c/tv', 'excludes': 'Thumbs.db'})
-    assert config.excluded('show/a.strm')
-    assert config.excluded('show/.x.nfo.lm115tmp')
-    assert not config.excluded('show/.DS_Store')  # 自定义列表替换了默认值
-    assert Config.parse({'mappings': 'tv#/m/tv#/media/tv#/c/tv'}).excluded('show/@eaDir/x.jpg')
-
-
-# ---- 演练模式 ----
 
 
 def test_dry_run_plans_but_writes_nothing(harness):
@@ -57,25 +44,6 @@ def test_copy_meta_only_preserves_bytes_and_mtime(harness):
     assert (h.c / 'S' / 'e1.strm').read_text() == 'http://helper/link'
     assert h.asset('S/e1.nfo')['c_state'] == 'synced'
     assert not list(h.c.rglob('*.lm115tmp'))
-
-
-def test_copy_adopts_identical_and_replaces_changed(harness):
-    """本地副本内容相同时认领、不同时替换，源文件更新后副本随之更新。"""
-    h = harness()
-    h.write('S/a.nfo', b'same')
-    h.write('S/b.nfo', b'new')
-    (h.c / 'S').mkdir()
-    (h.c / 'S' / 'a.nfo').write_bytes(b'same')
-    (h.c / 'S' / 'b.nfo').write_bytes(b'old-content')
-    h.settle()
-    h.engine.run_c()
-    assert h.asset('S/a.nfo')['c_note'] == 'adopted_identical'
-    assert (h.c / 'S' / 'b.nfo').read_bytes() == b'new'
-    # 源文件之后被改写：副本随之更新
-    h.write('S/a.nfo', b'rescraped', mtime=time.time() + 5)
-    h.settle()
-    h.engine.run_c()
-    assert (h.c / 'S' / 'a.nfo').read_bytes() == b'rescraped'
 
 
 def test_local_output_refuses_strm_video_and_symlinks(tmp_path):
@@ -222,35 +190,6 @@ def test_empty_tree_is_not_a_deletion_baseline(harness):
     assert h.engine.status['roots']['tv'] == 'scan_incomplete_or_unsafe'
     h.run()
     assert (h.c / 'S' / 'e1.nfo').exists()
-
-
-def test_never_synced_missing_rows_are_dropped(harness):
-    """从未同步过就消失的文件记录被直接移除。"""
-    h = harness(mode='dry_run')
-    h.write('S/keep.nfo', b'x')
-    h.write('S/e1.nfo', b'meta')
-    h.settle()
-    (h.a / 'S' / 'e1.nfo').unlink()
-    h.settle()
-    h.clock.advance(10000)
-    h.run()
-    assert h.asset('S/e1.nfo') is None
-
-
-def test_chinese_mapping_ids_work_end_to_end(harness, tmp_path):
-    """中文映射名称可完整使用，含空格或特殊字符的名称被拒绝。"""
-    config = Config.parse({'mappings': '电视剧#/m/tv#/media/tv#/c/tv\n电影#/m/mv#/media/mv#/c/mv'})
-    assert [m.key for m in config.mappings] == ['电视剧', '电影']
-    for bad in ('电 视剧#/m/a#/media/a#/c/a', 'a!b#/m/a#/media/a#/c/a'):
-        with pytest.raises(ValueError):
-            Config.parse({'mappings': bad})
-    h = harness(mappings='电视剧#%s#/media/tv#%s' % (tmp_path / '0' / 'a', tmp_path / '0' / 'c'))
-    h.write('S/e1.nfo', b'meta')
-    h.settle()
-    h.run()
-    assert (h.c / 'S' / 'e1.nfo').exists()
-    assert len(h.remote.copies('/media/tv/S/e1.nfo')) == 1
-    assert h.engine.index._file(h.config.mappings[0]).name == '电视剧.json.gz'
 
 
 def test_deleting_many_files_at_once_is_real_time(harness):

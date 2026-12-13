@@ -1,6 +1,8 @@
 """插件页面的数据接口：把流程中的请求、求片人、管理员、资源与规则方案整理成页面需要的 JSON，并把页面操作转交给流程。
 
-每个方法返回 {success, message, data}，由插件入口包装成 MoviePilot 的接口响应；这里不依赖 FastAPI，便于测试。
+每个方法返回 {success, message, data}，由插件入口包装成 MoviePilot 的 schemas.Response；success 为假只表示操作被流程拒绝
+（状态不允许、正在处理等）。请求本身不成立（找不到、参数不对）时抛出 WebError，由入口转成对应的 HTTP 状态码。
+这里不依赖 FastAPI，便于测试。
 """
 from collections import Counter
 from datetime import datetime, timedelta
@@ -32,8 +34,18 @@ def ok(data=None, message=''):
 
 
 def fail(message):
-    """失败响应。"""
+    """操作被流程拒绝。"""
     return {'success': False, 'message': message, 'data': None}
+
+
+class WebError(Exception):
+    """请求本身不成立：status 为 HTTP 状态码（404 找不到、422 参数不对），message 给页面显示。"""
+
+    def __init__(self, status, message):
+        """记录状态码与提示。"""
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 class WebApi:
@@ -97,10 +109,12 @@ class WebApi:
                 'reasons': [{'rule': name, 'effect': effect} for name, effect in entry['reasons']],
                 'resource': entry['resource']}
 
-    def _request_or_fail(self, rid):
-        """按编号取请求，返回 (请求, None)；找不到时返回 (None, 失败响应)。"""
+    def _request(self, rid):
+        """按编号取请求；找不到时抛出 404。"""
         request = self.store.request(rid)
-        return (request, None) if request else (None, fail('找不到请求 #%s' % rid))
+        if request is None:
+            raise WebError(404, '找不到请求 #%s' % rid)
+        return request
 
     @staticmethod
     def _outcome(done, message):
@@ -129,7 +143,8 @@ class WebApi:
             'requesters': [self._requester_view(k, r, counts) for k, r in requesters],
             'owner': self._owner_view(),
             # 多次猜错后锁定：没有码，要管理员点“换个绑定码”才生成
-            'bind': {'code': bind.get('code', ''), 'expires': bind.get('expires', 0), 'locked': bool(bind.get('locked')),
+            'bind': {'code': bind.get('code', ''), 'expires': bind.get('expires', 0),
+                     'locked': bool(bind.get('locked')),
                      'command': '%s绑定审批 %s 你的名字' % (settings.prefix, bind['code']) if bind.get('code') else ''},
             'schemes': [{'id': s['id'], 'name': s['name']} for s in self.service.schemes()],
             'counts': {'todo': sum(1 for v in views if v['todo']),
@@ -178,16 +193,14 @@ class WebApi:
     def resources(self, rid, keyword='', dropped=False):
         """请求的资源搜索状态与排好序的结果；被规则排除的只给数量，页面要看时（dropped）才返回。
         带 keyword（关键词或 /正则/）时只返回匹配的资源序号，页面在已有的列表里筛，不再重传全部资源。"""
-        request, error = self._request_or_fail(rid)
-        if error:
-            return error
+        request = self._request(rid)
         result = self.service.results.get(request['id'])
         if not result:
             return ok({'state': ''})
         if keyword:
             problem = keyword_problem(keyword)
             if problem:
-                return fail(problem)
+                raise WebError(422, problem)
             matched = filter_entries(result['entries'] + result['dropped'], keyword)
             return ok({'state': result['state'], 'indexes': [e['index'] for e in matched]})
         if dropped:
@@ -219,19 +232,17 @@ class WebApi:
 
     def search(self, rid, scheme_id, actor):
         """开始搜索资源（必要时先批准下载）。"""
-        request, error = self._request_or_fail(rid)
-        return error or self._outcome(*self.service.start_search(None, actor, request, scheme_id or None))
+        return self._outcome(*self.service.start_search(None, actor, self._request(rid), scheme_id or None))
 
     def preview(self, rid, raw_scheme):
         """用页面上还没保存的方案给已搜到的资源排一次序，返回保留与排除的结果。"""
-        request = self.store.request(rid)
-        result = self.service.results.get(request['id']) if request else None
+        result = self.service.results.get(self._request(rid)['id'])
         if not result or result['state'] != 'done':
             return fail('先搜索这个请求的资源，再预览方案效果')
         try:
             scheme = normalize_scheme(raw_scheme)
         except RuleError as error:
-            return fail(str(error))
+            raise WebError(422, str(error))
         regroup = scheme['rule_groups'] != result['rule_groups']
         kept, dropped = rank(scheme, result['items'])
         return ok({'entries': [self._entry_view(e) for e in kept[:PREVIEW_LIMIT]], 'kept': len(kept),
@@ -240,88 +251,69 @@ class WebApi:
 
     def apply_scheme(self, rid, scheme_id, actor):
         """改用另一个已保存的方案：规则组相同时直接重新排序，不同时（或还没有可用的搜索结果）按新方案重新搜索。"""
-        request, error = self._request_or_fail(rid)
-        if error:
-            return error
+        request = self._request(rid)
         scheme = self.service.scheme_by_id(scheme_id)
         if scheme is None:
-            return fail('找不到这个方案')
+            raise WebError(404, '找不到这个方案')
         if self.service.rerank(request, scheme):
             return ok(None, '已按方案“%s”重新排序' % scheme['name'])
         return self._outcome(*self.service.start_search(None, actor, request, scheme['id']))
 
     def download(self, rid, index, actor):
         """下载搜索结果中原始序号为 index 的资源。"""
-        request = self.store.request(rid)
-        result = self.service.results.get(request['id']) if request else None
+        request = self._request(rid)
+        result = self.service.results.get(request['id'])
         if not result or result['state'] != 'done':
             return fail('搜索结果已过期，请重新搜索')
         entry = next((e for e in result['entries'] + result['dropped'] if e['index'] == index), None)
         if entry is None:
-            return fail('找不到这条资源，请刷新后再试')
+            raise WebError(404, '找不到这条资源，请刷新后再试')
         return self._outcome(*self.service.download(None, actor, request, entry))
 
     def subscribe(self, rid, seasons, params, enable, actor):
-        """建订阅：电影不需要季；剧集至少选一季（已指定季的请求只能订那一季）。"""
-        request, error = self._request_or_fail(rid)
-        if error:
-            return error
+        """建订阅：电影不需要季；剧集至少选一季（已指定季的请求只能订那一季）。params 是订阅参数（类型已由接口模型校验），
+        没填的项不传，由 MoviePilot 按默认值处理。"""
+        request = self._request(rid)
         if not is_tv(request['media']):
             seasons = [None]
         elif request.get('season') is not None:
             seasons = [request['season']]
         else:
-            available = set(request_seasons(request))
-            seasons = sorted({int(s) for s in seasons or [] if int(s) in available})
+            seasons = sorted(set(seasons) & set(request_seasons(request)))
             if not seasons:
-                return fail('请选择要订阅的季')
-        clean = {}
-        for key in ('quality', 'resolution', 'effect', 'include', 'exclude', 'downloader', 'save_path'):
-            value = str((params or {}).get(key) or '').strip()
-            if value:
-                clean[key] = value
-        sites = [int(s) for s in (params or {}).get('sites') or [] if str(s).isdecimal()]
-        groups = [str(g) for g in (params or {}).get('filter_groups') or [] if str(g).strip()]
-        if sites:
-            clean['sites'] = sites
-        if groups:
-            clean['filter_groups'] = groups
-        if (params or {}).get('best_version'):
-            clean['best_version'] = 1
-        return self._outcome(*self.service.subscribe(None, actor, request, seasons, clean, bool(enable)))
+                raise WebError(422, '请选择要订阅的季')
+        clean = {key: value.strip() if isinstance(value, str) else value for key, value in params.items()}
+        clean = {key: value for key, value in clean.items() if value not in (None, '', [], False)}
+        if clean.get('best_version'):
+            clean['best_version'] = 1  # MoviePilot 订阅表里存成整数
+        return self._outcome(*self.service.subscribe(None, actor, request, seasons, clean, enable))
 
     def reject(self, rid, reason, actor):
         """拒绝请求。"""
-        request, error = self._request_or_fail(rid)
-        return error or self._outcome(*self.service.reject(None, actor, request, (reason or '').strip()))
+        return self._outcome(*self.service.reject(None, actor, self._request(rid), reason.strip()))
 
     def close(self, rid, actor):
         """手动结束一个还在进行的请求。"""
-        request, error = self._request_or_fail(rid)
-        return error or self._outcome(*self.service.close(actor, request))
+        return self._outcome(*self.service.close(actor, self._request(rid)))
 
     def requester(self, key, action, name, notices, actor):
         """求片人操作：允许、拒绝、移除、改备注名与通知开关。"""
         record = self.store.requester(key)
         if record is None:
-            return fail('找不到这个求片人')
+            raise WebError(404, '找不到这个求片人')
         if action in ('allow', 'block'):
-            return self._outcome(*self.service.decide_requester(None, actor, record['code'], action == 'allow',
-                                                                name or ''))
+            return self._outcome(*self.service.decide_requester(None, actor, record['code'], action == 'allow', name))
         with self.store.lock:
             if action == 'remove':
                 self.store.data['requesters'].pop(key, None)
                 message = '已移除'
-            elif action == 'update':
-                record['name'] = (name or '').strip()[:30]
-                if isinstance(notices, dict):
+            else:
+                record['name'] = name.strip()[:30]
+                if notices is not None:
                     # 只保存和默认值不同的开关，之后改默认值时没单独改过的项仍跟着默认值走
                     defaults = self.service.settings.notices
-                    record['notices'] = {k: bool(v) for k, v in notices.items()
-                                         if k in NOTICE_TYPES and bool(v) != defaults.get(k)}
+                    record['notices'] = {k: v for k, v in notices.items() if k in NOTICE_TYPES and v != defaults.get(k)}
                 message = '已保存'
-            else:
-                return fail('未知操作')
             self.store.commit()
         self.service.log.info(fmt('求片人', '页面%s' % message, actor, subject=record.get('name') or record['code']))
         return ok(None, message)
@@ -329,7 +321,8 @@ class WebApi:
     def _owner_view(self):
         """管理员的名字与可以在聊天里回指令的账号。"""
         owner = self.store.data['owner']
-        accounts = [{'key': Addr.from_dict(a['addr']).key, 'channel': a['addr']['channel'], 'source': a['addr']['source'],
+        accounts = [{'key': Addr.from_dict(a['addr']).key, 'channel': a['addr']['channel'],
+                     'source': a['addr']['source'],
                      'userid': a['addr']['userid'], 'bound': a.get('bound')} for a in owner['accounts']]
         return {'name': self.store.display_name(OWNER_KEY), 'accounts': accounts}
 
@@ -337,13 +330,15 @@ class WebApi:
         """管理员：改名，或解除某个聊天账号的绑定。"""
         with self.store.lock:
             owner = self.store.data['owner']
-            if action == 'rename' and (name or '').strip():
+            if action == 'rename':
+                if not name.strip():
+                    raise WebError(422, '名字不能为空')
                 owner['name'] = name.strip()[:30]
                 message = '已改名'
-            elif action == 'unbind' and key and self.store.unbind_owner(key):
-                message = '已解除绑定'
             else:
-                return fail('账号不存在或操作不对')
+                if not (key and self.store.unbind_owner(key)):
+                    raise WebError(404, '找不到这个聊天账号')
+                message = '已解除绑定'
             self.store.commit()
         self.service.log.info(fmt('管理员', '页面%s' % message, actor, key or ''))
         return ok(self._owner_view(), message)
@@ -355,12 +350,14 @@ class WebApi:
 
     def save_schemes(self, schemes, actor):
         """保存全部规则方案。"""
-        done, message = self.service.save_schemes(schemes or [], actor)
-        return ok(self.service.schemes(), message) if done else fail(message)
+        done, message = self.service.save_schemes(schemes, actor)
+        if not done:  # 方案写得不对（校验不通过、ID 重复、一个都没有）
+            raise WebError(422, message)
+        return ok(self.service.schemes(), message)
 
     @staticmethod
     def new_preset(key):
         """按预设生成一个新方案（不保存，由页面编辑后保存）。"""
         if key not in PRESETS:
-            return fail('没有这个预设')
+            raise WebError(404, '没有这个预设')
         return ok(preset(key))

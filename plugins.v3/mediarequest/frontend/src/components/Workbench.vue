@@ -102,7 +102,7 @@ function refresh() {
 // 订阅对话框需要 MoviePilot 的规则组，读取一次即可。
 async function loadRuleGroups() {
   try {
-    ruleGroups.value = (await call(props.api, 'get', `${base.value}/schemes`, { only: 'rule_groups' })).data.rule_groups || []
+    ruleGroups.value = (await call(props.api, 'get', `${base.value}/rule_groups`)).data || []
   } catch {
     ruleGroups.value = []
   }
@@ -479,7 +479,7 @@ onBeforeUnmount(() => {
       </VWindowItem>
     </VWindow>
 
-    <ResourceDialog v-model="resourceOpen" :api="api" :plugin-id="pluginId" :request="target" :schemes="overview?.schemes || []" @notify="notify" @changed="load(true)" />
+    <ResourceDialog v-model="resourceOpen" :api="api" :plugin-id="pluginId" :host-sdk="hostSdk" :request="target" :schemes="overview?.schemes || []" @notify="notify" @changed="load(true)" />
     <SubscribeDialog v-model="subscribeOpen" :api="api" :plugin-id="pluginId" :host-sdk="hostSdk" :request="target" :rule-groups="ruleGroups" @notify="notify" @changed="load(true)" />
 
     <VDialog :model-value="!!ask" max-width="30rem" @update:model-value="closeAsk">
@@ -538,7 +538,6 @@ onBeforeUnmount(() => {
       </VCard>
     </VDialog>
 
-    <VSnackbar v-model="host.fallback.show" :color="host.fallback.color" timeout="3000" location="top">{{ host.fallback.text }}</VSnackbar>
   </div>
 </template>
 

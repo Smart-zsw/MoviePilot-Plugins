@@ -7,7 +7,8 @@ from app.plugins.localmirror115.adapters import Host115
 
 
 class Chain:
-    """宿主存储链替身：按路径保存目录（id 与子项），记录每次调用。
+    """宿主存储链（StorageChain）替身：按路径保存目录（id 与子项），记录每次调用。
+    get_folder、upload_file 等方法都转给 run_module_strict 按方法名处理，子类只需改写这一个方法。
     与实测的 115 一致：按已删除目录的 id 列出时不报错，返回空列表。"""
     def __init__(self):
         """初始化空的目录表与调用记录。"""
@@ -41,12 +42,20 @@ class Chain:
                                  modify_time=None) for name in self.dirs[path]['files']]
         return children + files
 
-    run_module = run_module_strict
+    def get_file_item_strict(self, **kwargs):
+        """与 StorageChain 一致：直接返回条目，确认不存在时返回 None。"""
+        return self.run_module_strict('get_file_item_strict', **kwargs).item
+
+    def __getattr__(self, method):
+        """存储链的其他方法（get_folder、upload_file、delete_file）按方法名转给 run_module_strict。"""
+        if method.startswith('_'):
+            raise AttributeError(method)
+        return lambda **kwargs: self.run_module_strict(method, **kwargs)
 
 
 def remote(chain):
     """用替身存储链创建 Host115。"""
-    return Host115(chain, SimpleNamespace)
+    return Host115('u115', chain, SimpleNamespace)
 
 
 def test_deleted_directory_is_not_mistaken_for_an_empty_one():
@@ -104,7 +113,6 @@ def test_concurrent_uploads_into_a_new_folder_create_it_once():
                 self.next_id += 1
                 return SimpleNamespace(type='dir', fileid=str(self.next_id), path=str(kwargs['path']), name='')
             return super().run_module_strict(method, **kwargs)
-        run_module = run_module_strict
 
     chain = SlowChain()
     host = remote(chain)
@@ -128,9 +136,8 @@ def test_network_errors_from_the_host_are_remote_failures():
         def run_module_strict(self, method, **kwargs):
             """模拟连接被重置。"""
             raise ConnectionError('reset by peer')
-        run_module = run_module_strict
 
-    host = Host115(BrokenChain(), SimpleNamespace, limiter=RateLimiter(qps=0, failure_threshold=3))
+    host = Host115('u115', BrokenChain(), SimpleNamespace, limiter=RateLimiter(qps=0, failure_threshold=3))
     failures = []
     host.limiter.failure = lambda: failures.append(1)
     with pytest.raises(RemoteUnknown) as caught:
@@ -152,7 +159,6 @@ def test_new_folder_is_not_created_again_while_the_index_lags():
             if method == 'get_file_item_strict':
                 return SimpleNamespace(item=None)
             return []
-        run_module = run_module_strict
 
     chain = LaggyChain()
     host = remote(chain)

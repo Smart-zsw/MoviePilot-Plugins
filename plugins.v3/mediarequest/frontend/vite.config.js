@@ -18,6 +18,7 @@ export default defineConfig({
       shared: {
         vue: { requiredVersion: false, generate: false, singleton: true },
         vuetify: { requiredVersion: false, generate: false, singleton: true },
+        'vuetify/styles': { requiredVersion: false, generate: false, singleton: true },
       },
       format: 'esm',
     }),
@@ -52,6 +53,22 @@ export default defineConfig({
   css: {
     postcss: {
       plugins: [
+        {
+          // 联邦组件的样式不能污染 MoviePilot：去掉来自 vuetify、@mdi 的样式，以及不属于本插件（.mr-）的
+          // .v-、.mdi- 全局规则（MoviePilot 插件开发指南 8.3）
+          postcssPlugin: 'host-style-filter',
+          Root(root) {
+            const file = root.source?.input?.file?.replaceAll('\\', '/') || ''
+            if (file.includes('/node_modules/vuetify/') || file.includes('/node_modules/@mdi/')) {
+              root.nodes = []
+              return
+            }
+            root.walkRules(rule => {
+              const selector = rule.selector || ''
+              if (!selector.includes('.mr-') && (selector.includes('.v-') || selector.includes('.mdi-'))) rule.remove()
+            })
+          },
+        },
         {
           postcssPlugin: 'internal:charset-removal',
           AtRule: {

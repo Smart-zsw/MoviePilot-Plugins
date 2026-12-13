@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { call, names, pluginBase, posterUrl, pubTime, sizeText } from '../utils'
+import { QUIET, call, names, pluginBase, posterUrl, pubTime, sizeText, useHost } from '../utils'
 import TorrentEntry from './TorrentEntry.vue'
 
 const props = defineProps({
@@ -8,9 +8,11 @@ const props = defineProps({
   pluginId: { type: String, default: 'MediaRequest' },
   request: { type: Object, default: null },
   schemes: { type: Array, default: () => [] },
+  hostSdk: { type: Object, default: null },
 })
 const open = defineModel({ type: Boolean, default: false })
 const emit = defineEmits(['notify', 'changed'])
+const host = useHost(props)
 
 const base = computed(() => pluginBase(props.pluginId))
 const state = ref({ state: '' })
@@ -19,7 +21,6 @@ const keyword = ref('')
 const schemeId = ref('')
 const showDropped = ref(false)
 const busy = ref(false)
-const confirmEntry = ref(null)
 const matched = ref(null)  // 关键词筛选命中的资源序号（Set）；没写关键词时为 null
 let pollTimer = null
 let filterTimer = null
@@ -116,8 +117,8 @@ async function loadIcons(entries) {
   const found = await Promise.all(
     ids.map(id =>
       props.api
-        .get(`site/icon/${id}`)
-        .then(res => res?.icon ?? res?.data?.icon ?? '')
+        .get(`site/icon/${id}`, QUIET)  // 没有图标的站点会返回失败，显示站点首字即可
+        .then(res => res?.data?.icon || '')
         .catch(() => ''),
     ),
   )
@@ -149,7 +150,9 @@ watch(sentinel, element => {
 
 // 读取搜索状态与结果；还在搜索时每 2 秒再查一次。
 // 每次读取编号，只采用最后一次发出的结果：快速换方案、重新搜索或关掉再打开别的请求时，晚到的旧结果不会覆盖新的。
+// 轮询出错只提示第一次；请求本身不成立（找不到、插件停用等 4xx）时不再轮询。
 let loadSeq = 0
+let loadFailed = false
 async function load() {
   if (!props.request) return
   const seq = ++loadSeq
@@ -164,9 +167,12 @@ async function load() {
       if (keyword.value) loadMatches()
       if (showDropped.value) loadDropped()
     }
+    loadFailed = false
   } catch (error) {
     if (seq !== loadSeq) return
-    emit('notify', error.message, 'error')
+    if (!loadFailed) emit('notify', error.message, 'error')
+    loadFailed = true
+    if (error.response) return  // 插件明确拒绝（停用了、请求不存在等）就不再轮询；连不上时稍后再试
   }
   clearTimeout(pollTimer)
   if (open.value && state.value.state === 'searching') pollTimer = setTimeout(load, 2000)
@@ -233,9 +239,17 @@ async function changeScheme(value) {
   }
 }
 
-async function download() {
-  const entry = confirmEntry.value
-  confirmEntry.value = null
+// 点了一条资源：确认后下载
+async function pick(entry) {
+  const r = entry.resource
+  const yes = await host.confirm({
+    type: 'info', title: '下载这个资源？', confirmText: '下载',
+    content: `【${r.site}】${r.title}\n${sizeText(r.size)}，做种 ${r.seeders || 0}；将以求片人的名义下载，入库后按通知设置通知求片人。`,
+  })
+  if (yes) download(entry)
+}
+
+async function download(entry) {
   busy.value = true
   try {
     const { message } = await call(props.api, 'post', `${base.value}/download`, { rid: props.request.id, index: entry.index })
@@ -385,10 +399,10 @@ onBeforeUnmount(() => {
           <!-- 卡片视图与列表视图共用同一个资源条目组件 -->
           <template v-else>
             <div v-if="viewType === 'card'" class="mr-cards">
-              <TorrentEntry v-for="e in rendered" :key="e.index" :entry="e" layout="card" :icon="siteIcon(e.resource.site_id)" :disabled="busy" @pick="confirmEntry = e" />
+              <TorrentEntry v-for="e in rendered" :key="e.index" :entry="e" layout="card" :icon="siteIcon(e.resource.site_id)" :disabled="busy" @pick="pick(e)" />
             </div>
             <VCard v-else class="mr-rows" variant="flat">
-              <TorrentEntry v-for="e in rendered" :key="e.index" :entry="e" layout="row" :icon="siteIcon(e.resource.site_id)" :disabled="busy" @pick="confirmEntry = e" />
+              <TorrentEntry v-for="e in rendered" :key="e.index" :entry="e" layout="row" :icon="siteIcon(e.resource.site_id)" :disabled="busy" @pick="pick(e)" />
             </VCard>
             <div v-if="rendered.length < visible.length" ref="sentinel" class="mr-res__more">
               已显示 {{ rendered.length }} / {{ visible.length }} 个，继续往下滚动加载
@@ -398,21 +412,6 @@ onBeforeUnmount(() => {
       </VCardText>
     </VCard>
 
-    <VDialog :model-value="!!confirmEntry" max-width="36rem" @update:model-value="confirmEntry = null">
-      <VCard v-if="confirmEntry" title="下载这个资源？">
-        <VCardText>
-          <div class="mb-1">【{{ confirmEntry.resource.site }}】{{ confirmEntry.resource.title }}</div>
-          <div class="text-caption text-medium-emphasis">
-            {{ sizeText(confirmEntry.resource.size) }}，做种 {{ confirmEntry.resource.seeders }}；将以求片人的名义下载，入库后按通知设置通知求片人。
-          </div>
-        </VCardText>
-        <VCardActions>
-          <VSpacer />
-          <VBtn @click="confirmEntry = null">取消</VBtn>
-          <VBtn color="primary" variant="flat" @click="download">下载</VBtn>
-        </VCardActions>
-      </VCard>
-    </VDialog>
   </VDialog>
 </template>
 

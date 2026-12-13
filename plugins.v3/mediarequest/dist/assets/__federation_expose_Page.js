@@ -5,8 +5,9 @@ import { S as StatusPanel } from './StatusPanel.js';
 const {resolveComponent:_resolveComponent,createVNode:_createVNode,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 
 // pluginId、hostSdk 由宿主传入；插件分身有自己的 ID，跳转要去分身自己的工作台
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
 
-const _sfc_main = {
+const _sfc_main = /*@__PURE__*/Object.assign({ inheritAttrs: false }, {
   __name: 'Page',
   props: {
   api: { type: Object, default: () => ({}) },
@@ -15,6 +16,7 @@ const _sfc_main = {
 },
   emits: ['close'],
   setup(__props, { emit: __emit }) {
+
 
 const props = __props;
 const emit = __emit;
@@ -87,6 +89,6 @@ return (_ctx, _cache) => {
 }
 }
 
-};
+});
 
 export { _sfc_main as default };

@@ -45,6 +45,7 @@ class FakeHost:
     def __init__(self):
         """初始化可由测试修改的返回值。"""
         self.sent = []
+        self.candidates = []  # 发出的影片候选列表：(接收人, 说明, 影片身份键列表)
         self.medias = (None, [MOVIE])
         self.library = (False, {'category': '', 'seasons': {}})
         self.existing_sid = None
@@ -63,14 +64,19 @@ class FakeHost:
         """按钮回调数据。"""
         return '[PLUGIN]MediaRequest|' + data
 
-    def send(self, addr, title, text, buttons=None, image=None, reply=True):
+    def send(self, addr, title, text, buttons=None, image=None, link=None, reply=True):
         """记录消息。"""
         self.sent.append((addr.key, title or '', text or ''))
 
     @staticmethod
-    def spawn(work):
+    def spawn(work, lane='task'):
         """立即执行后台任务。"""
         work()
+
+    def send_medias(self, addr, title, medias):
+        """记录发出的影片候选列表。"""
+        self.candidates.append((addr.key, title, [m['key'] for m in medias]))
+        return True
 
     def search_media(self, keyword):
         """返回设定的候选影片。"""

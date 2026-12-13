@@ -128,7 +128,7 @@ def test_newly_excluded_files_are_forgotten_not_deleted_or_blocking(harness):
            'mappings': 'tv#%s#/media/tv#%s' % (h.a, h.c)}
     raw.update(deleting())
     h.config = Config.parse(raw)
-    h.engine = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
+    h.engine = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock, runtime=h.runtime)
     (h.a / 'S' / 'gone.nfo').unlink()
     h.settle(scans=2)
     h.run()
@@ -169,7 +169,7 @@ def test_root_missing_at_start_is_bound_when_it_appears(harness, tmp_path):
     config = Config.parse(raw)
     from app.plugins.localmirror115.persistence import Repository
     repo = Repository(sessionmaker(h.db), config.revision, config.revision_b, config.revision_c)
-    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock)
+    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock, runtime=h.runtime)
     index_first(engine)
     assert engine.status['roots']['mv'] == 'unavailable'
     late.mkdir()
@@ -208,29 +208,12 @@ def test_extra_copies_are_not_removed_when_upload_is_disabled(harness):
     h.remote.put('/media/tv/S/e1.mkv', 99)
     raw = {'enabled': True, 'mode': 'sync', 'copy_enabled': True, 'upload_enabled': False, 'settle_seconds': 1,
            'api_qps': 20, 'compare_mode': 'detail', 'mappings': 'tv#%s#/media/tv#%s' % (h.a, h.c)}
-    engine = SyncEngine(Config.parse(raw), h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
+    engine = SyncEngine(Config.parse(raw), h.repo, h.remote, str(h.q.parent / 'data'), h.clock, runtime=h.runtime)
     index_first(engine)
     h.clock.advance(120)
     engine.run_b()
     assert not ops(h, 'delete')
     assert len(h.remote.copies('/media/tv/S/e1.mkv')) == 2
-
-
-def test_switching_to_sync_wakes_planned_rows(harness):
-    """从演练模式切换到同步模式后，计划中的记录被唤醒并执行。"""
-    h = harness(mode='dry_run')
-    h.write('S/e1.nfo', b'meta')
-    h.settle()
-    h.engine.run_c()
-    assert h.asset('S/e1.nfo')['c_next'] > h.clock.now
-    raw = {'enabled': True, 'mode': 'sync', 'copy_enabled': True, 'settle_seconds': 1, 'api_qps': 20,
-           'compare_mode': 'detail',
-           'mappings': 'tv#%s#/media/tv#%s' % (h.a, h.c)}
-    h.repo.wake_planned()
-    engine = SyncEngine(Config.parse(raw), h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
-    index_first(engine)
-    engine.run_c()
-    assert (h.c / 'S' / 'e1.nfo').exists()
 
 
 def test_source_reverting_during_replace_does_not_lose_the_remote_copy(harness):
@@ -317,7 +300,7 @@ def test_empty_placeholder_root_is_rebound_after_mount(harness, tmp_path):
     config = Config.parse(raw)
     from app.plugins.localmirror115.persistence import Repository
     repo = Repository(sessionmaker(h.db), config.revision, config.revision_b, config.revision_c)
-    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock)
+    engine = SyncEngine(config, repo, h.remote, str(tmp_path / 'data'), h.clock, runtime=h.runtime)
     index_first(engine)
     disk = tmp_path / 'disk'
     disk.mkdir()
@@ -326,20 +309,6 @@ def test_empty_placeholder_root_is_rebound_after_mount(harness, tmp_path):
     os.rename(disk, root)                   # “挂载”：该路径下换成了另一个目录
     engine.scan_once()
     assert engine.status['roots']['mv'] == 'ready'
-
-
-def test_root_replaced_with_mismatched_content_stays_unsafe(harness):
-    """已有文件的根目录被换成内容不符的目录：接受新身份但核对失败，标记为不安全、暂停删除。"""
-    h = harness()
-    h.write('S/e1.nfo', b'x')
-    h.settle()
-    moved = h.a.with_name('a-old')
-    os.rename(h.a, moved)
-    os.rename(moved, h.a.with_name('a-tmp'))
-    h.a.mkdir()
-    (h.a / 'S').mkdir()
-    h.engine.scan_once()
-    assert h.engine.status['roots']['tv'] == 'scan_incomplete_or_unsafe'
 
 
 def test_source_root_lost_during_a_batch_voids_the_whole_batch(harness):

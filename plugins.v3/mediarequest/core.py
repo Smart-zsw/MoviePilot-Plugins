@@ -697,6 +697,24 @@ def media_label(media, season=None):
     return label
 
 
+# 与 MoviePilot 的 MediaInfo.detail_link 一致；键是影片身份键的来源前缀
+DETAIL_LINKS = {'douban': 'https://movie.douban.com/subject/%s', 'bangumi': 'https://bgm.tv/subject/%s',
+                'anilist': 'https://anilist.co/anime/%s', 'imdb': 'https://www.imdb.com/title/%s',
+                'tvdb': 'https://thetvdb.com/search?query=%s'}
+
+
+def media_link(media):
+    """影片在来源站点的详情页。识别时 MoviePilot 给出的链接随影片存下；早先存下的影片没有，按影片身份补出同样的地址。"""
+    if media.get('link'):
+        return media['link']
+    source, _, media_id = (media.get('key') or '').partition(':')
+    if not media_id:
+        return ''
+    if source == 'tmdb':
+        return 'https://www.themoviedb.org/%s/%s' % ('tv' if is_tv(media) else 'movie', media_id)
+    return DETAIL_LINKS[source] % media_id if source in DETAIL_LINKS else ''
+
+
 # ---------- 入库合并 ----------
 
 class Batcher:

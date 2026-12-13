@@ -48,7 +48,7 @@ def parse_mappings(value):
     return rows
 
 
-WATCH_MODES = ('fast', 'compatibility', 'off')  # 表单只提供前两种；'off' 由 watch_enabled=False 推导
+WATCH_MODES = ('fast', 'compatibility')  # 性能模式用系统文件事件，兼容模式轮询
 DEFAULT_SCAN_CRON = '0 4 * * 3,6'   # 每周三、六 04:00
 
 
@@ -69,7 +69,6 @@ class Config:
     mappings: tuple
     enabled: bool = False
     mode: str = 'dry_run'
-    watch_enabled: bool = True
     transfer_event_enabled: bool = True
     scan_enabled: bool = False        # 仅作兜底：变化主要由监控和整理完成事件捕获
     adopt_existing: bool = True
@@ -81,7 +80,6 @@ class Config:
     delete_delay_hours: float = 0.0
     settle_seconds: float = 5.0
     scan_seconds: float = 900.0         # 被阻止的删除多久复查一次（不在设置界面中，旧配置沿用）
-    force_polling: bool = False
     max_files: int = 2000000
     video_extensions: frozenset = VIDEO_EXTENSIONS
     excludes: tuple = DEFAULT_EXCLUDES + SYSTEM_EXCLUDES
@@ -91,6 +89,8 @@ class Config:
     poll_seconds: float = 10.0
     compare_mode: str = 'tree'           # tree：导出目录树（cookie）；detail：逐目录 Open API 列表
     p115_cookie: str = field(default='', repr=False)  # 不进入 repr，避免泄露到日志
+    storage_115: str = ''              # 选定的115账号：MoviePilot 存储实例 ID；空或类型名 u115 表示第一个115账号
+    b_generation: int = 0              # 115账号的代数（插件数据里记录，换账号时加一）：115 同步记录与快照按代区分
     remote_refresh_hours: float = 24.0
     tree_timeout_minutes: float = 60.0
     api_qps: float = 2.0
@@ -99,7 +99,7 @@ class Config:
     cooldown_max_seconds: float = 1800.0
     notify_enabled: bool = True
     scan_cron: str = DEFAULT_SCAN_CRON
-    watch_mode: str = 'fast'          # fast：文件系统事件；compatibility：轮询；off：关闭
+    watch_mode: str = 'fast'          # 取值见 WATCH_MODES
 
     @staticmethod
     def _hash(*parts):
@@ -114,8 +114,9 @@ class Config:
 
     @property
     def revision_b(self):
-        """每个映射 A 根加 B 根的修订标识。"""
-        return {m.key: self._hash(m.key, m.source, m.remote) for m in self.mappings}
+        """每个映射 A 根加 B 根的修订标识；换过115账号时再加上账号代数（第 0 代不计入，升级前的同步记录照旧有效）。"""
+        generation = (self.b_generation,) if self.b_generation else ()
+        return {m.key: self._hash(m.key, m.source, m.remote, *generation) for m in self.mappings}
 
     @property
     def revision_c(self):
@@ -224,24 +225,22 @@ class Config:
         cron = ' '.join(str(raw.get('scan_cron') or DEFAULT_SCAN_CRON).split())
         if len(cron.split()) != 5:
             raise ValueError('定时扫描周期须为5段cron表达式，例如 %s' % DEFAULT_SCAN_CRON)
-        watch_mode = raw.get('watch_mode') or None
-        if watch_mode is None:  # 未设置监控模式时由 watch_enabled / force_polling 推导
-            watch_mode = ('off' if not raw.get('watch_enabled', True)
-                          else 'compatibility' if raw.get('force_polling') else 'fast')
+        watch_mode = raw.get('watch_mode') or 'fast'
         if watch_mode not in WATCH_MODES:
             raise ValueError('监控模式只能是性能模式或兼容模式')
         flag = lambda key, default: bool(raw.get(key, default))
         return cls(
             mappings=tuple(mappings), enabled=flag('enabled', False), mode=mode,
-            watch_enabled=watch_mode != 'off', transfer_event_enabled=flag('transfer_event_enabled', True),
+            transfer_event_enabled=flag('transfer_event_enabled', True),
             scan_enabled=flag('scan_enabled', False), adopt_existing=flag('adopt_existing', True),
             copy_enabled=flag('copy_enabled', False), upload_enabled=flag('upload_enabled', False),
             delete_enabled=flag('delete_enabled', False), delete_b_enabled=flag('delete_b_enabled', False),
             delete_c_enabled=flag('delete_c_enabled', True), delete_delay_hours=delay,
-            settle_seconds=settle, scan_seconds=scan, force_polling=watch_mode == 'compatibility',
+            settle_seconds=settle, scan_seconds=scan,
             max_files=limit, video_extensions=video_set, excludes=exclude_list,
             verify_window_minutes=verify_window, upload_workers=workers, poll_seconds=poll, compare_mode=compare,
             p115_cookie=str(raw.get('p115_cookie') or '').strip(), remote_refresh_hours=refresh,
+            storage_115=str(raw.get('storage_115') or '').strip(),
             tree_timeout_minutes=tree_timeout, api_qps=qps, failure_threshold=threshold,
             cooldown_base_seconds=cool_base, cooldown_max_seconds=cool_max,
             notify_enabled=flag('notify_enabled', True), scan_cron=cron, watch_mode=watch_mode,

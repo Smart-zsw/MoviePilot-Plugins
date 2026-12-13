@@ -8,8 +8,9 @@ const {unref:_unref,createVNode:_createVNode,openBlock:_openBlock,createElementB
 const _hoisted_1 = { class: "pa-4" };
 
 // 宿主允许刷新（首页可见）时状态面板每 30 秒自己刷新，回到首页时立即重读一次。
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
 
-const _sfc_main = {
+const _sfc_main = /*@__PURE__*/Object.assign({ inheritAttrs: false }, {
   __name: 'Dashboard',
   props: {
   api: { type: Object, default: () => ({}) },
@@ -19,6 +20,7 @@ const _sfc_main = {
   hostSdk: { type: Object, default: null },
 },
   setup(__props) {
+
 
 const props = __props;
 const host = useHost(props);
@@ -36,6 +38,6 @@ return (_ctx, _cache) => {
 }
 }
 
-};
+});
 
 export { _sfc_main as default };

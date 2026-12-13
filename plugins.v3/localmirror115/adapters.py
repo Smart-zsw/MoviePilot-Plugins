@@ -1,9 +1,10 @@
-"""115 访问边界：Open API 经宿主 u115 存储模块调用；可选的 cookie 接口（p115client）用于导出目录树和批量删除。
+"""115 访问边界：Open API 经宿主存储链（StorageChain）调用选定的 115 账号；可选的 cookie 接口（p115client）
+用于导出目录树和批量删除。
 
-依赖的宿主行为（MoviePilot v3.2.5，filemanager/storages/u115.py）：
+依赖的宿主行为（MoviePilot v3.2.5 起，filemanager/storages/u115.py）：
 - 向已有同名文件的目录上传会产生第二个同名文件，因此替换前必须先删除所有副本；
 - 上传可能返回没有 fileid 的合成条目，因此只有目录列表显示恰好一个大小正确的副本后才信任上传结果；
-- 列表失败会经 run_module_strict 抛出异常，从而区分“未知”与“为空”；
+- 列目录失败时只有严格调用（run_module_strict）会抛出异常，从而区分“未知”与“为空”；
 - 按已删除目录的 id 列出时不报错、只返回空列表（实测），所以缓存的目录列出为空时要按路径重新确认。"""
 import collections
 import importlib.util
@@ -11,8 +12,8 @@ import threading
 import time
 from pathlib import Path, PurePosixPath
 
+from app.chain.storage import StorageChain
 from app.schemas.file import FileItem
-from app.sdk.chain import ChainBase
 
 from .log import error_detail, fmt, logger, note_label
 
@@ -107,6 +108,29 @@ class RateLimiter:
             except Exception:
                 pass
 
+    def export(self, wall=time.time):
+        """导出冷却与失败记录（按墙上时钟），插件重载时交给新的限速器接着用。"""
+        with self.lock:
+            now = self.clock()
+            return {'saved_at': wall(), 'cooldown_left': max(0.0, self.cooldown_until - now),
+                    'cooldowns': self.cooldowns, 'calls': self.calls,
+                    'failures_ago': [now - at for at in self.failures],
+                    'last_failure_ago': None if self.last_failure_at is None else now - self.last_failure_at}
+
+    def restore(self, saved, wall=time.time):
+        """接上导出时的冷却与失败记录，扣除导出以来经过的时间。"""
+        if not isinstance(saved, dict):
+            return
+        with self.lock:
+            now = self.clock()
+            passed = max(0.0, wall() - float(saved.get('saved_at') or wall()))
+            self.cooldown_until = now + max(0.0, float(saved.get('cooldown_left') or 0) - passed)
+            self.cooldowns = int(saved.get('cooldowns') or 0)
+            self.calls = int(saved.get('calls') or 0)
+            self.failures = [now - float(ago) - passed for ago in saved.get('failures_ago') or []]
+            ago = saved.get('last_failure_ago')
+            self.last_failure_at = None if ago is None else now - float(ago) - passed
+
     def recently_failed(self):
         """处于冷却中或窗口内已有失败时返回 True：此时不宜发起大批量请求。"""
         with self.lock:
@@ -195,25 +219,24 @@ class Remote:
 
 
 class Host115(Remote):
-    """宿主 u115 存储模块的适配器；不记录提供方错误信息，因其可能含签名 URL 或令牌。"""
-    storage = 'u115'
+    """宿主 115 存储的适配器，固定操作 storage 指定的账号；不记录提供方错误信息，因其可能含签名 URL 或令牌。"""
     directory_delete = True
 
-    def __init__(self, chain, file_item_cls, limiter=None, stop=None):
-        """绑定存储链、FileItem 类、限速器与停止信号。"""
+    def __init__(self, storage, chain, file_item_cls, limiter=None, stop=None):
+        """绑定 115 账号（存储实例 ID，旧版 MoviePilot 是类型名 u115）、存储链、FileItem 类、限速器与停止信号。"""
         super().__init__(limiter, stop)
         self.chain = chain
         self.FileItem = file_item_cls
+        self.storage = storage
         self.folders = {}  # 远端目录路径 -> (目录条目, 缓存时间)：列目录时省去一次查询
         self.folder_lock = threading.Lock()  # 同一目录不能被两个上传同时创建（115 会出现同名目录）
         self.created = {}  # 本插件最近建好的目录 -> (目录条目, 时间)：115 索引生效前按路径查不到，也不再重复创建
 
-    def _call(self, strict, method, **kwargs):
-        """经限速器调用宿主存储方法，并把结果反馈给限速器。"""
+    def _call(self, method, *args, **kwargs):
+        """经限速器调用宿主存储链的方法，并把结果反馈给限速器。"""
         self.limiter.acquire(self.stop)
         try:
-            runner = self.chain.run_module_strict if strict else self.chain.run_module
-            result = runner(method, **kwargs)
+            result = method(*args, **kwargs)
         except (ConnectionError, TimeoutError) as error:
             # 网络中断、超时是115请求失败（不是本地读写失败）：在这里统一归类，所有调用方都按“结果不明”处理
             self.limiter.failure()
@@ -228,29 +251,31 @@ class Host115(Remote):
         return result
 
     def _item(self, path, kind, fileid=None):
-        """为给定路径构造 u115 存储的 FileItem；目录路径以 / 结尾。"""
+        """为给定路径构造所选115账号的 FileItem；目录路径以 / 结尾。"""
         text = str(path) + ('/' if kind == 'dir' and str(path) != '/' else '')
         return self.FileItem(storage=self.storage, path=text, type=kind, fileid=fileid,
                              name=PurePosixPath(str(path)).name)
 
     def folder(self, path):
         """返回远端目录条目；确认不存在返回 None，无法确认抛 RemoteUnknown，非目录抛 RemoteConflict。"""
+        # 严格查询：返回 None 是提供方确认不存在（不算失败）；无法确认时抛出 StorageQueryError
+        self.limiter.acquire(self.stop)
         try:
-            folder = self._call(True, 'get_file_item_strict', storage=self.storage, path=Path(str(path)))
+            result = self.chain.get_file_item_strict(storage=self.storage, path=Path(str(path)))
         except Exception as error:
+            self.limiter.failure()
             raise RemoteUnknown('folder_query_failed') from error
-        # item=None 的查询结果表示确认不存在；单纯的 None 表示提供方无应答，属于未知。
-        if folder is None or not hasattr(folder, 'item'):
-            raise RemoteUnknown('folder_query_unconfirmed')
-        result = folder.item
+        self.limiter.success()
         if result is not None and getattr(result, 'type', None) != 'dir':
             raise RemoteConflict('remote_not_directory')
         return result
 
     def list_folder(self, folder):
-        """列出目录的直接子项；请求失败或无结果时抛出 RemoteUnknown。"""
+        """列出目录的直接子项；请求失败或无结果时抛出 RemoteUnknown。
+        存储链的 list_files 会吞掉失败（返回 None 并在 MoviePilot 消息中心记一条模块出错），115 风控期间会刷屏，
+        所以列目录直接用处理链公开的 run_module_strict：失败时抛出异常，由这里按“结果不明”处理。"""
         try:
-            items = self._call(True, 'list_files', fileitem=folder, recursion=False)
+            items = self._call(self.chain.run_module_strict, 'list_files', fileitem=folder, recursion=False)
         except Exception as error:
             raise RemoteUnknown('folder_list_failed') from error
         if items is None:
@@ -353,7 +378,7 @@ class Host115(Remote):
             cached = self._cached_folder(key)
             if cached is not None:
                 return cached
-            folder = self._call(False, 'get_folder', storage=self.storage, path=Path(key))
+            folder = self._call(self.chain.get_folder, storage=self.storage, path=Path(key))
             if folder is None or not getattr(folder, 'fileid', None) or getattr(folder, 'type', None) != 'dir':
                 raise RemoteUnknown('folder_create_failed')
             self._remember(key, folder)  # 之后列这个目录省去一次查询
@@ -364,21 +389,21 @@ class Host115(Remote):
 
     def upload(self, folder, local_path, name):
         """上传本地文件到远端目录，返回条目或 None；结果须经目录列表确认后才可信。"""
-        item = self._call(False, 'upload_file', fileitem=folder, path=Path(local_path), new_name=name)
+        item = self._call(self.chain.upload_file, fileitem=folder, path=Path(local_path), new_name=name)
         return entry(item) if item is not None else None
 
     def delete(self, path, fileid):
         """按 fileid 删除远端文件；没有 fileid 时返回 False。"""
         if not fileid:
             return False
-        return bool(self._call(False, 'delete_file', fileitem=self._item(path, 'file', fileid)))
+        return bool(self._call(self.chain.delete_file, fileitem=self._item(path, 'file', fileid)))
 
     def delete_dir(self, path, fileid):
         """按 fileid 删除远端目录（宿主删除接口同样接受目录 id）。"""
         if not fileid:
             return False
         self.forget_folders(path)
-        return bool(self._call(False, 'delete_file', fileitem=self._item(path, 'dir', fileid)))
+        return bool(self._call(self.chain.delete_file, fileitem=self._item(path, 'dir', fileid)))
 
     def delete_many(self, items):
         """删除多个文件或目录，返回已删除的 fileid 集合；删除的目录同时清出目录缓存。"""
@@ -526,13 +551,9 @@ def normalise_tree(paths, root_path):
     return counts  # 次数大于 1 表示 115 上有同名重复文件
 
 
-class _MirrorStorageChain(ChainBase):
-    """插件专用的存储处理链，仅用于调用宿主存储模块方法。"""
-
-
-def build_host_remote(limiter=None, stop=None):
-    """创建基于宿主存储链的 Host115 适配器。"""
-    return Host115(_MirrorStorageChain(), FileItem, limiter, stop)
+def build_host_remote(storage, limiter=None, stop=None):
+    """创建操作指定 115 账号（存储实例 ID）的 Host115 适配器。"""
+    return Host115(storage, StorageChain(), FileItem, limiter, stop)
 
 
 def transfer_target(event):

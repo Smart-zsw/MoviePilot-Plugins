@@ -83,7 +83,7 @@ def test_failed_item_in_a_batch_is_confirmed_by_one_listing(harness):
 
 def host(batch):
     """创建一个只记录删除调用的 Host115，可选配批量通道。"""
-    remote = Host115(chain=None, file_item_cls=SimpleNamespace, stop=threading.Event())
+    remote = Host115('u115', chain=None, file_item_cls=SimpleNamespace, stop=threading.Event())
     remote.single = []
     remote.delete = lambda path, fileid: remote.single.append(fileid) or True
     remote.delete_dir = lambda path, fileid: remote.single.append(fileid) or True

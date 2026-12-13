@@ -15,7 +15,7 @@ ROOT_LABELS = {
     'unavailable': ('目录不可用', 'error'),
 }
 WATCH_LABELS = {
-    'native_requested': ('性能模式', 'success'), 'polling': ('兼容模式', 'success'), 'disabled': ('监控已关闭', 'grey'),
+    'native_requested': ('性能模式', 'success'), 'polling': ('兼容模式', 'success'),
     'failed_retrying': ('监控出错，自动重试中', 'warning'),
 }
 

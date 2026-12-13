@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { call, effectOptions, pluginBase, posterUrl, qualityOptions, resolutionOptions, useHost } from '../utils'
+import { QUIET, call, effectOptions, pluginBase, posterUrl, qualityOptions, resolutionOptions, useHost } from '../utils'
 
 const props = defineProps({
   api: { type: Object, required: true },
@@ -35,13 +35,13 @@ async function loadOptions() {
   optionsLoaded = true
   const fetch = async url => {
     try {
-      const result = await props.api.get(url)
-      return Array.isArray(result) ? result : result?.data || []
+      const result = await props.api.get(url, QUIET)  // 这两个接口直接返回列表
+      return Array.isArray(result) ? result : []
     } catch {
       return []
     }
   }
-  const [siteList, clients, dirs] = await Promise.all([fetch('site/'), fetch('download/clients'), host.downloadPaths(props.api).catch(() => [])])
+  const [siteList, clients, dirs] = await Promise.all([fetch('site/'), fetch('download/clients'), host.downloadPaths().catch(() => [])])
   sites.value = siteList.filter(s => s.is_active !== false).map(s => ({ title: s.name, value: s.id }))
   downloaders.value = [{ title: '默认', value: '' }, ...clients.map(c => ({ title: c.name, value: c.name }))]
   paths.value = [...new Set(dirs)].map(path => ({ title: path, value: path }))

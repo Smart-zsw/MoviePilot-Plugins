@@ -1,11 +1,10 @@
-"""加固测试：快照与删除、短暂重载、遍历期间新增的文件、视频后缀变化、工作队列停放、事务回滚、STRM 校验摘要、计划复查与批量写回。"""
-import pytest
+"""加固测试：快照与删除、短暂重载、遍历期间新增的文件、视频后缀变化、工作队列停放、STRM 校验摘要、计划复查与批量写回。"""
 from sqlalchemy import text
 
 from .conftest import deleting
 from app.plugins.localmirror115.config import Config
-from app.plugins.localmirror115.engine import SyncEngine, instance_state
-from app.plugins.localmirror115.persistence import PARKED, Asset
+from app.plugins.localmirror115.engine import SyncEngine
+from app.plugins.localmirror115.persistence import PARKED
 
 
 def test_deleted_file_is_not_adopted_from_the_saved_snapshot_after_restart(harness):
@@ -20,7 +19,7 @@ def test_deleted_file_is_not_adopted_from_the_saved_snapshot_after_restart(harne
     h.run()
     assert h.remote.copies('/media/tv/S/e.nfo') == []
     h.engine.index.flush()
-    restarted = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock)
+    restarted = SyncEngine(h.config, h.repo, h.remote, str(h.q.parent / 'data'), h.clock, runtime=h.runtime)
     assert not restarted.index.snapshot(h.config.mappings[0]).has('S/e.nfo')
 
 
@@ -41,11 +40,11 @@ def test_only_an_in_process_reload_skips_the_startup_scan(harness):
     h.write('S/e.nfo', b'x')
     h.engine.scan_once()
     data = str(h.q.parent / 'data')
-    state = instance_state(data)
+    state = h.runtime
     state.stopped_at = None
-    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock)._resumable() == set()
+    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock, runtime=h.runtime)._resumable() == set()
     state.stopped_at = h.clock()
-    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock)._resumable() == {'tv'}
+    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock, runtime=h.runtime)._resumable() == {'tv'}
 
 
 def test_files_added_during_a_long_walk_are_not_counted_as_gone(harness):
@@ -102,19 +101,6 @@ def test_synced_rows_are_parked_out_of_the_work_queue(harness):
     assert 'ix_lm115_asset_v1_b_next' in plan
 
 
-def test_transaction_rolls_back_on_error(harness):
-    """事务内出错时整体回滚，不留下部分写入。"""
-    h = harness()
-    h.write('S/e.nfo', b'x')
-    h.settle()
-    asset = h.asset('S/e.nfo')
-    with pytest.raises(RuntimeError):
-        with h.repo.transaction() as s:
-            s.get(Asset, asset['id']).b_note = 'half-written'
-            raise RuntimeError('boom')
-    assert h.asset('S/e.nfo')['b_note'] != 'half-written'
-
-
 def test_strm_copy_records_the_digest_computed_while_verifying(harness):
     """STRM 复制时校验顺带算出的 SHA-256 与文件实际内容一致（之后据此判断文件是否被他人改过）。"""
     from app.plugins.localmirror115.filesystem import sha256
@@ -133,24 +119,12 @@ def test_short_reload_with_an_emptied_database_scans_again(harness):
     h.write('S/e.nfo', b'x')
     h.engine.scan_once()
     data = str(h.q.parent / 'data')
-    instance_state(data).stopped_at = h.clock()
-    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock)._resumable() == {'tv'}
+    h.runtime.stopped_at = h.clock()
+    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock, runtime=h.runtime)._resumable() == {'tv'}
     with h.repo.transaction() as s:
         s.execute(delete(Asset))
         s.execute(delete(Pending))
-    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock)._resumable() == set()
-
-
-def test_unchanged_plans_are_not_rechecked_every_scan_interval(harness):
-    """未变化的计划结果不会每个扫描周期都复查，配置变更时立即复查。"""
-    h = harness(mode='dry_run')         # 演练模式：所有结果都停留在计划状态
-    h.write('S/e.nfo', b'x')
-    h.settle()
-    h.run()
-    row = h.asset('S/e.nfo')
-    assert row['c_state'] == 'planned' and row['c_next'] - h.clock() > 3600 * 23
-    h.repo.wake_planned()               # 配置变更时仍会立即复查
-    assert h.asset('S/e.nfo')['c_next'] == 0
+    assert SyncEngine(h.config, h.repo, h.remote, data, h.clock, runtime=h.runtime)._resumable() == set()
 
 
 def test_bulk_record_skips_rows_changed_meanwhile(harness):

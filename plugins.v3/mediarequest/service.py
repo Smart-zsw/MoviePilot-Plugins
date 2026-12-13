@@ -9,7 +9,7 @@ from .core import (ACTIVE, ALLOWED, APPLYING, APPROVED_DOWNLOAD, APPROVED_SUBSCR
                    OWN_ACTION_SECONDS, OWNER_KEY, PENDING, PICK, REJECTED, RESULTS_TTL, SESSION_TTL, STATUS_LABELS,
                    SUB_LINKABLE, SUB_OPEN, SUB_TRACKED, SUBSCRIBED, TODO, Addr, Batcher, after_subscription, batch_text,
                    count_recent, filter_entries, is_tv, is_whole_series, keyword_problem, library_summary,
-                   match_requests, media_label, missing_seasons, parse_command, parse_seasons, request_label,
+                   match_requests, media_label, media_link, missing_seasons, parse_command, parse_seasons, request_label,
                    request_seasons, resource_line, same_request, subscription_covers)
 from .log import account, fmt, who
 from .rules import RuleError, default_scheme, normalize_scheme, pick_scheme, rank
@@ -90,7 +90,7 @@ class Service:
         self._busy = set()   # 正在搜索或提交的请求编号，避免重复操作
         self._busy_lock = threading.Lock()
         self._own = {}       # 请求编号 → 截止时间：插件自己正在下载或建订阅，期间对上的事件算插件自己的
-        self.outbox = Outbox(host.spawn, self.log)
+        self.outbox = Outbox(lambda work: host.spawn(work, 'send'), self.log)
         self._seen = {}      # 最近处理过的入库事件，用于忽略重投
         self._seen_lock = threading.Lock()
         self._said = threading.local()  # 当前处理的指令原文；后台任务继承发起时的指令，同步对话时作抬头
@@ -207,10 +207,20 @@ class Service:
         if not medias:
             return self._reply(me.addr, '没找到「%s」，换个名字或加上年份试试。' % keyword)
         self.sessions[me.key] = {'items': medias, 'season': season, 'expires': self.clock() + SESSION_TTL}
-        lines = ['%d. %s · %s' % (i, media_label(m, season if is_tv(m) else None), m.get('type') or '')
-                 for i, m in enumerate(medias, 1)]
         pick = '%s1' % self.p if len(medias) == 1 else '%s1～%s%d' % (self.p, self.p, len(medias))
-        self._reply(me.addr, '找到这些，回复 %s 确认（要带 %s）：\n%s' % (pick, self.p, '\n'.join(lines)))
+        self._send_candidates(me.addr, '找到 %d 部，点开片名可以看详情确认，回复 %s 选定（要带 %s）' % (len(medias), pick, self.p),
+                              medias, season)
+
+    def _send_candidates(self, addr, title, medias, season):
+        """用 MoviePilot 自己的影片候选列表回复：每部链到它来源的详情页，TMDB 的链 TMDB、豆瓣的链豆瓣；
+        识别结果已不在时改发带详情链接的文字列表。管理员的对话照常同步到其他渠道（文字列表）。"""
+        text = '\n'.join('%d. %s · %s %s' % (i, media_label(m, season if is_tv(m) else None), m.get('type') or '',
+                                              m.get('link') or '') for i, m in enumerate(medias, 1))
+        self.outbox.put((addr.channel, addr.source),
+                        lambda: self.host.send_medias(addr, title, medias) or self.host.send(addr, title, text),
+                        subject=who(addr))
+        if self.settings.sync_chat and self.store.owner_account(addr.key):
+            self._mirror(addr, title, text)
 
     def _pick_candidate(self, me, number):
         """#1：确认候选影片并生成请求。"""
@@ -997,7 +1007,8 @@ class Service:
             if request is None or request['status'] in CLOSED:
                 return  # 静默期内被结束跟踪的请求不再通知
             subscribed = request['status'] in SUB_TRACKED
-            self.store.set_status(request, DONE if request['status'] == DOWNLOADING else request['status'], self.clock())
+            status = DONE if request['status'] == DOWNLOADING else request['status']
+            self.store.set_status(request, status, self.clock())
             self.store.record(self.clock(), 'episodes' if subscribed else 'done', request, detail)
             self.store.commit()
         self.log.info(fmt('入库', '新集入库' if subscribed else '已入库', detail, '%d 个文件' % group['count'],
@@ -1041,6 +1052,9 @@ class Service:
             lines.append('媒体库：%s' % library_summary(request['library']))
         if request.get('subscribed_seasons'):
             lines.append('已在订阅：第%s季' % '、'.join(map(str, request['subscribed_seasons'])))
+        link = media_link(request['media'])
+        if link:
+            lines.append('详情：%s' % link)
         buttons = [[{'text': BUTTONS[action], 'callback_data': self.host.callback('%s:%d' % (action, rid))}
                     for action in ('dl', 'sub', 'rej')]]
         self._to_owner('求片 %s' % self._subject(request), '\n'.join(lines), buttons=buttons,
@@ -1053,13 +1067,14 @@ class Service:
             title, text, image=image, buttons=buttons, source=source, save_history=save_history),
             subject=title or '管理员')
 
-    def _to_person(self, key, title, text, image=None):
-        """发给某个身份：管理员走 MoviePilot 的通知设置，其他人发到他求片用的聊天账号。所有给人的通知都经这里。"""
+    def _to_person(self, key, title, text, image=None, link=None):
+        """发给某个身份：管理员走 MoviePilot 的通知设置，其他人发到他求片用的聊天账号（link 是影片页面）。
+        所有给人的通知都经这里。"""
         if key == OWNER_KEY:
             return self._to_owner(title, text, image=image)
         record = self.store.requester(key)
         if record:
-            self._send(Addr.from_dict(record['addr']), title, text, image=image, reply=False)
+            self._send(Addr.from_dict(record['addr']), title, text, image=image, link=link, reply=False)
 
     def _mirror(self, addr, title, text, buttons=None):
         """把管理员在一个渠道里收到的回复连同他发的指令，同步到其他已启用的渠道，各渠道看到同一段对话；
@@ -1082,7 +1097,8 @@ class Service:
             if key == OWNER_KEY and kind in OWNER_MUTED:
                 continue
             if self.store.notices_of(key, self.settings.notices).get(kind):
-                self._to_person(key, title, text, image=request['media'].get('poster'))
+                self._to_person(key, title, text, image=request['media'].get('poster'),
+                                link=media_link(request['media']))
 
     def _broadcast(self, kind, title, text, exclude=()):
         """发给打开了某类全库通知的人。"""
@@ -1100,12 +1116,12 @@ class Service:
         if addr is not None and self.settings.sync_chat and self.store.owner_account(addr.key):
             self._mirror(addr, title, text, buttons)
 
-    def _send(self, addr, title, text, buttons=None, image=None, reply=True):
+    def _send(self, addr, title, text, buttons=None, image=None, link=None, reply=True):
         """排队定向发送一条消息；addr 为空（插件页面上的操作）时不发送。"""
         if addr is None:
             return
         self.outbox.put((addr.channel, addr.source), lambda: self.host.send(
-            addr, title, text, buttons=buttons, image=image, reply=reply), subject=who(addr))
+            addr, title, text, buttons=buttons, image=image, link=link, reply=reply), subject=who(addr))
 
     def _spawn(self, addr, work, rid=None):
         """在后台执行耗时操作（沿用发起时的指令上下文）；出错时记日志并告诉发起人。

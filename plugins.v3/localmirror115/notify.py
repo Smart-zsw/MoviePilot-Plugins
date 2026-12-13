@@ -1,4 +1,5 @@
 """同步结果通知：整轮结束后只发一条汇总，紧急告警按类别限流。"""
+import copy
 from contextlib import contextmanager
 import threading
 import time
@@ -19,13 +20,39 @@ SECTIONS = (
 )
 
 
+# 插件重载时交给新引擎接着用的字段（不含锁和当前所有者这类运行期对象）
+CARRIED = ('counts', 'items', 'first_at', 'last_at', 'idle_since', 'started_at', 'last_alert', 'retry_at', 'alerts',
+           'resolved', 'failed_more', 'probe_at', 'logged')
+
+
 def new_state():
     """创建通知共享状态。"""
-    # 只含数据和锁：模块重载后仍可用，已退役的工作线程也能继续记录结果。
+    # 只含数据和锁：保存配置换新引擎后，已退役的工作线程也能继续记录结果。
     return {'lock': threading.RLock(), 'counts': {}, 'items': {}, 'first_at': None,
             'last_at': None, 'idle_since': None, 'started_at': None, 'last_alert': {}, 'active': 0,
             'generation': 0, 'owner': None, 'sending': False, 'retry_at': 0, 'alerts': [], 'resolved': set(),
             'failed_more': 0, 'probe_at': 0}
+
+
+def export_state(state):
+    """导出本轮还没发出的汇总与告警记录（可序列化），插件重载后由 restore_state 接上。"""
+    with state['lock']:
+        saved = {key: state.get(key) for key in CARRIED}
+        saved['resolved'] = sorted(saved['resolved'] or ())
+        saved['alerts'] = [list(alert) for alert in saved['alerts'] or []]
+        return copy.deepcopy(saved)
+
+
+def restore_state(saved):
+    """按 export_state 导出的数据重建通知状态；数据不对时返回全新状态。"""
+    state = new_state()
+    if isinstance(saved, dict):
+        for key in CARRIED:
+            if key in saved:
+                state[key] = saved[key]
+        state['resolved'] = set(state['resolved'] or ())
+        state['alerts'] = [tuple(alert) for alert in state['alerts'] or []]
+    return state
 
 
 class Notifier:

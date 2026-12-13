@@ -3,6 +3,8 @@ import { useHost } from '../utils'
 import StatusPanel from './StatusPanel.vue'
 
 // pluginId、hostSdk 由宿主传入；插件分身有自己的 ID，跳转要去分身自己的工作台
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
+defineOptions({ inheritAttrs: false })
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: 'MediaRequest' },

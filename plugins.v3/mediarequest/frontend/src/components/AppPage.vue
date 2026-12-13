@@ -1,6 +1,8 @@
 <script setup>
 import Workbench from './Workbench.vue'
 
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
+defineOptions({ inheritAttrs: false })
 defineProps({
   api: { type: Object, default: () => ({}) },
   navKey: { type: String, default: 'main' },

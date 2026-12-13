@@ -1,5 +1,9 @@
 """本地115镜像插件入口：配置表单、生命周期、事件、API、定时服务和页面。"""
+import dataclasses
+import os
+import sys
 import time
+import types
 
 from apscheduler.triggers.cron import CronTrigger
 
@@ -8,16 +12,21 @@ from app.schemas.types import EventType, MessageType
 from app.sdk.events import eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
+from app.sdk.services import StorageHelper
 
-from .adapters import build_host_remote, transfer_target
+from .adapters import RateLimiter, build_host_remote, transfer_target
 from .config import (Config, DEFAULT_EXCLUDES, DEFAULT_SCAN_CRON, DEFAULT_VIDEO_EXTENSIONS, MAX_UPLOAD_WORKERS,
                      WARN_UPLOAD_WORKERS)
-from .engine import SyncEngine, notification_state
+from .engine import SyncEngine, new_runtime
 from .log import fmt
-from .notify import Notifier
+from .notify import Notifier, export_state, new_state, restore_state
 from .persistence import Asset, Pending, Repository
 
 STATS_TTL = 10  # 状态页与仪表盘数据库统计的缓存秒数
+STORAGE_TYPE = 'u115'  # MoviePilot 115 网盘存储的类型
+CARRY_KEY = 'runtime_carry'  # 插件重载时交给新实例的运行状态（只在同一进程内有效）
+ACCOUNT_KEY = 'b_account'    # 115同步记录属于哪个115账号：{id, generation}
+CARRY_TTL = 3600             # 停止后超过这么久才再启动（例如卸载后重装）时不再接上运行状态
 
 MAPPING_EXAMPLE = ('电影#/media/movies#/115/movies#/strm/movies\n'
                    '剧集#/media/tv#/115/tv#/strm/tv')
@@ -31,7 +40,7 @@ DEFAULTS = {
     # 变化监测
     'watch_mode': 'fast', 'transfer_event_enabled': True, 'scan_enabled': False, 'scan_cron': DEFAULT_SCAN_CRON,
     # 115比对
-    'compare_mode': 'tree', 'p115_cookie': '',
+    'storage_115': '', 'compare_mode': 'tree', 'p115_cookie': '',
     'mappings': DEFAULT_MAPPINGS,
     # 同步删除
     'delete_enabled': False, 'delete_b_enabled': False, 'delete_c_enabled': True,
@@ -128,8 +137,47 @@ def _panel(title, icon, rows):
     ]}
 
 
-def build_form():
-    """构建插件配置表单。"""
+def accounts_115():
+    """MoviePilot 里配置的 115 账号：[(存储实例 ID, 名称)]。旧版 MoviePilot 没有实例 ID，用类型名。读取失败时抛出异常。"""
+    return [(getattr(s, 'id', None) or s.type, s.name or s.type)
+            for s in StorageHelper.get_storagies() if s.type == STORAGE_TYPE]
+
+
+def _legacy_runtime(data_path):
+    """1.0.2 及以前把运行状态放在进程级对象里：从它升级上来的第一个实例接上其中的冷却、停止时间、本轮汇总，
+    并和它还没传完的上传共用工作锁，升级那一刻不会重复上传。没有时返回 None。
+
+    旧限速器换成新的（按导出的冷却与失败记录重建），旧版的通知状态则继续共用，好让旧版还没传完的上传把结果记进本轮汇总。"""
+    holder = sys.modules.get('_localmirror115_runtime')
+    state = getattr(holder, 'instances', {}).get(str(data_path))
+    if state is None:
+        return None
+    limiter = None
+    if state.limiter is not None:
+        limiter = RateLimiter(qps=0)
+        limiter.restore(RateLimiter.export(state.limiter))  # 旧限速器的字段与新版一致，只是没有 export
+    notifications = getattr(holder, 'notifications', {}).get(str(data_path))
+    if notifications is None:
+        notifications = new_state()
+    else:
+        for key, value in new_state().items():
+            notifications.setdefault(key, value)
+    return types.SimpleNamespace(stopped_at=state.stopped_at, limiter=limiter, notifications=notifications,
+                                 locks={'upload': state.b_lock, 'copy': state.c_lock, 'export': state.export_lock})
+
+
+def process_token():
+    """当前进程的身份：进程号加启动时刻（Linux 读 /proc）。插件重载时只有同一进程内才沿用上一个实例的运行状态。"""
+    try:
+        with open('/proc/self/stat', encoding='utf-8') as handle:
+            started = handle.read().rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        started = ''
+    return '%d:%s' % (os.getpid(), started)
+
+
+def build_form(accounts=()):
+    """构建插件配置表单；accounts 是 MoviePilot 里的 115 账号 [(ID, 名称)]。"""
     intro = {'component': 'VAlert', 'props': {
         'type': 'info', 'variant': 'tonal', 'density': 'compact', 'class': 'mb-3 text-body-2',
         'prepend-icon': 'mdi-information-outline',
@@ -152,7 +200,10 @@ def build_form():
                 '网络盘会自动改用轮询；识别不到时再选兼容模式', md=3, narrow=True),
             _switch('transfer_event_enabled', 'MP整理完成事件', '整理完成后立即处理', offset=1),
             _switch('scan_enabled', '定时兜底扫描', '万一漏掉变化时补齐，正常用不到；周期在高级设置'))]),
-        _section('115比对', 'mdi-cloud-search-outline', [_row(
+        _section('115账号与比对', 'mdi-cloud-search-outline', [_row(
+            _select('storage_115', '115账号', [{'title': name, 'value': key} for key, name in accounts],
+                    '在 MoviePilot 的存储设置里配置的115网盘；下方 Cookie 须属于这个账号，换账号后会重新核对115上的文件',
+                    md=6)), _row(
             _select('compare_mode', '比对方式', [
                 {'title': '目录树（推荐）', 'value': 'tree'},
                 {'title': '逐个详细比对', 'value': 'detail'}],
@@ -217,10 +268,12 @@ def build_form():
 
 class LocalMirror115(_PluginBase):
     """插件主类：按配置管理同步引擎，并向宿主提供页面、API、定时服务与事件处理。"""
+    # 115 账号按存储实例 ID 固定，只处理本机（storage 为 local）的整理事件，可以接收多存储实例的事件
+    supports_storage_instances = True
     plugin_name = '本地115镜像'
     plugin_desc = '本地媒体库实时同步到115，并把非视频文件复制到STRM目录'
     plugin_icon = 'https://raw.githubusercontent.com/Smart-zsw/MoviePilot-Plugins/main/icons/localmirror115.png'
-    plugin_version = '1.0.2'
+    plugin_version = '1.0.3'
     plugin_author = 'Smart-zsw'
     author_url = 'https://github.com/Smart-zsw'
     plugin_config_prefix = 'localmirror115_'
@@ -228,44 +281,51 @@ class LocalMirror115(_PluginBase):
     auth_level = 1
 
     def init_plugin(self, config=None):
-        """宿主加载插件或保存配置时调用：解析配置并重建同步引擎。"""
-        old = getattr(self, '_engine', None)
-        if old is not None and not old.stop():
-            # 上传无法中断；模块锁会让下一个引擎等它完成。
-            logger.warning('【停止】上一个工作线程还在完成上传，新的引擎会等它结束后再处理')
+        """宿主加载插件或保存配置时调用：解析配置并重建同步引擎。配置有误或找不到115账号时不抛出，
+        插件停在未启动，详情页显示原因，设置页照常能打开修改。"""
+        self._retire(getattr(self, '_engine', None))
         self._engine = None
         self._repository = None
-        merged = dict(DEFAULTS)
-        merged.update(config or {})
-        if config and 'watch_mode' not in config:
-            merged.pop('watch_mode')  # 交由 Config.parse 从 watch_enabled / force_polling 推导
+        self._config, self._problem, self._warning = None, '', ''
+        if getattr(self, '_runtime', None) is None:
+            self._runtime = self._restore_runtime()
         try:
-            self._config = Config.parse(merged)
+            self._config = self._parse(config)
         except ValueError as error:
-            logger.error('【启动】配置有误，插件未启动：%s', error)
-            raise
+            self._problem = '配置有误，插件未启动：%s' % error
+            logger.error('【启动】%s', self._problem)
+            return
         if not self._config.enabled:
             logger.info('【启动】插件未启用')
             return
-        handle = self.get_database()
-        self._repository = Repository(handle.session, self._config.revision, self._config.revision_b,
-                                      self._config.revision_c, engine=handle.engine)
-        remote = build_host_remote() if self._config.upload_enabled or self._config.mode == 'dry_run' \
-            or self._config.delete_b_enabled else None
-        self._engine = SyncEngine(self._config, self._repository, remote, self.get_data_path(),
-                                  notifier=self._notifier())
-        batch = remote is not None and remote.batch_delete is not None
         c = self._config
-        on = lambda flag: '开' if flag else '关'
+        needs_remote = c.upload_enabled or c.delete_b_enabled  # 要上传或删除115上的文件
+        account = self._account() if needs_remote or c.mode == 'dry_run' else None
+        if account is None:
+            if needs_remote:
+                logger.error('【启动】%s', self._problem)
+                return
+            self._problem = ''  # 不上传也不删除115上的文件时用不到115账号
+            record = self.get_data(ACCOUNT_KEY) or {}
+            self._config = dataclasses.replace(c, b_generation=int(record.get('generation') or 0))
+        c = self._config  # 带上了115账号的代数
+        handle = self.get_database()
+        self._repository = Repository(handle.session, c.revision, c.revision_b, c.revision_c, engine=handle.engine)
+        remote = build_host_remote(account[0]) if account else None
+        self._engine = SyncEngine(c, self._repository, remote, self.get_data_path(),
+                                  notifier=self._notifier(), runtime=self._runtime)
+        batch = remote is not None and remote.batch_delete is not None
+        on = lambda flag: '开' if flag else '关'  # noqa: E731
         logger.info(fmt('启动', '本地115镜像启动', '试运行（只记录不执行）' if c.mode == 'dry_run' else '正式同步',
                         '上传115 %s' % on(c.upload_enabled), '复制到STRM目录 %s' % on(c.copy_enabled),
                         '同步删除 %s' % on(c.delete_enabled), '删除115 %s' % on(c.delete_b_enabled),
                         '删除STRM %s' % on(c.delete_c_enabled),
                         '115批量删除 %s' % ('开' if batch else '关（未填Cookie或未装p115client，逐个删除）'),
                         '同时上传 %d 个' % c.upload_workers,
-                        '监控 %s' % {'fast': '性能模式', 'compatibility': '兼容模式', 'off': '关'}[c.watch_mode],
+                        '监控 %s' % {'fast': '性能模式', 'compatibility': '兼容模式'}[c.watch_mode],
                         'MP整理事件 %s' % on(c.transfer_event_enabled),
                         '定时兜底扫描 %s' % (c.scan_cron if c.scan_enabled else '关'),
+                        '115账号 %s' % (account[1] if account else '不需要'),
                         '115比对 %s' % ('目录树' if c.compare_mode == 'tree' else '逐个详细比对'),
                         '通知 %s' % on(c.notify_enabled)))
         if c.upload_workers >= WARN_UPLOAD_WORKERS:
@@ -277,14 +337,107 @@ class LocalMirror115(_PluginBase):
                             '非视频文件 → %s' % m.output, subject='[%s] %s' % (m.key, m.source)))
         self._engine.start()
 
+    @staticmethod
+    def _parse(config):
+        """合并默认值后解析配置；有误时抛出 ValueError。"""
+        merged = dict(DEFAULTS)
+        merged.update(config or {})
+        return Config.parse(merged)
+
+    def _account(self):
+        """确定要操作的115账号并记入账号代数，返回 (ID, 名称)；找不到时把原因记在 _problem，返回 None。
+
+        设置里没选过账号（升级前的配置）或存的是类型名 u115（旧版 MoviePilot 没有存储实例 ID）时用第一个115账号，
+        和插件以前的做法一致。插件数据里记着115同步记录属于哪个账号：换成别的账号时代数加一，同步记录与快照随之失效、
+        重新核对；还是同一个账号（包括 MoviePilot 升级后同一账号从类型名换成实例 ID）时一切照旧。
+
+        Cookie 是某个115账号的登录凭据，记录里也记着它属于哪个账号（以填写时的账号为准）。换了账号却没换 Cookie 时，
+        Cookie 仍指向原账号，用它导出的目录树和批量删除都会落到原账号上：这时不用 Cookie，并在详情页提醒。"""
+        try:
+            accounts = accounts_115()
+        except Exception as error:
+            self._problem = '读取 MoviePilot 的存储设置失败，插件未启动：%s' % error
+            return None
+        if not accounts:
+            self._problem = 'MoviePilot 里还没有配置115网盘，插件未启动；请先在“设定 → 存储”里添加115网盘'
+            return None
+        choice = self._config.storage_115
+        account = next((a for a in accounts if a[0] == choice), None)
+        if account is None and choice in ('', STORAGE_TYPE):
+            account = accounts[0]
+        if account is None:
+            self._problem = '设置里选的115账号在 MoviePilot 里已经不存在，插件未启动；请在插件设置里重新选择115账号'
+            return None
+
+        def matches(stored):
+            """插件数据里记的账号是否就是当前账号。"""
+            return stored in (None, account[0]) or (stored == STORAGE_TYPE and account[0] == accounts[0][0])
+        record = self.get_data(ACCOUNT_KEY) or {}
+        generation = int(record.get('generation') or 0)
+        if not matches(record.get('id')):
+            generation += 1
+            logger.info('【启动】换了115账号（%s），115上的文件会重新核对', account[1])
+        cookie = self._config.p115_cookie
+        digest = Config._hash(cookie) if cookie else ''
+        owner = record.get('cookie_owner') if record.get('cookie') == digest else account[0]
+        updated = {'id': account[0], 'generation': generation, 'cookie': digest, 'cookie_owner': owner}
+        if updated != record:
+            self.save_data(ACCOUNT_KEY, updated)
+        changes = {'b_generation': generation}
+        if cookie and not matches(owner):
+            changes['p115_cookie'] = ''
+            self._warning = ('换了115账号，但设置里的 Cookie 还是原来那个账号的：已暂停目录树比对和批量删除，'
+                             '改为逐个比对、逐个删除。请在插件设置里填写当前账号（%s）的 Cookie' % account[1])
+            logger.warning('【启动】%s', self._warning)
+        self._config = dataclasses.replace(self._config, **changes)
+        return account
+
     def _notifier(self):
-        """创建通知器：以插件消息发送，通知状态按数据目录在进程内共享。"""
+        """创建通知器：以插件消息发送；本轮还没发出的汇总放在插件实例的运行状态里，换引擎后接着用。"""
         config = self._config
 
         def send(title, text):
             """以插件消息发送一条通知。"""
             self.post_message(mtype=MessageType.Plugin, title=title, text=text)
-        return Notifier(send, config.notify_enabled, state=notification_state(self.get_data_path()))
+        return Notifier(send, config.notify_enabled, state=self._runtime.notifications)
+
+    def _restore_runtime(self):
+        """新插件实例的运行状态：插件刚在同一进程内重载过时，接上上一个实例停止时留下的冷却、短暂重启判断和本轮汇总。"""
+        data_path = self.get_data_path()
+        carry = self.get_data(CARRY_KEY)
+        legacy = _legacy_runtime(data_path) if carry is None else None
+        runtime = new_runtime(data_path, legacy)
+        if isinstance(carry, dict) and carry.get('process') == process_token() \
+                and 0 <= time.time() - float(carry.get('saved_at') or 0) <= CARRY_TTL:
+            runtime.stopped_at = carry.get('stopped_at')
+            if carry.get('limiter'):
+                runtime.limiter = RateLimiter(qps=0)
+                runtime.limiter.restore(carry['limiter'])
+            runtime.notifications = restore_state(carry.get('notifications'))
+        elif legacy is not None:
+            runtime.stopped_at, runtime.limiter = legacy.stopped_at, legacy.limiter
+            runtime.notifications = legacy.notifications
+        if carry is not None:
+            self.del_data(CARRY_KEY)
+        return runtime
+
+    def _save_runtime(self):
+        """插件停止后保存运行状态，同一进程内重载出的新实例接着用。"""
+        runtime = getattr(self, '_runtime', None)
+        if runtime is None:
+            return
+        self.save_data(CARRY_KEY, {'process': process_token(), 'saved_at': time.time(),
+                                   'stopped_at': runtime.stopped_at,
+                                   'limiter': runtime.limiter.export() if runtime.limiter else None,
+                                   'notifications': export_state(runtime.notifications)})
+
+    @staticmethod
+    def _retire(engine):
+        """停下一代引擎并关闭它的数据仓库。上传无法中断：正在传的文件会传完，但上一代不再读写数据库，
+        新引擎（用同一把文件锁等它传完）重新列目录核对这个文件。"""
+        if engine is not None:
+            engine.stop()  # 是否立即停止由 stop() 记录日志
+            engine.repository.close()
 
     def get_database_models(self):
         """宿主获取插件的数据库模型。"""
@@ -340,8 +493,14 @@ class LocalMirror115(_PluginBase):
                     logger.info('【监控】该路径不在任何映射的本地目录下，忽略：%s', path)
 
     def get_form(self):
-        """宿主获取配置表单与默认值。"""
-        return build_form(), dict(DEFAULTS)
+        """宿主获取配置表单与默认值；115账号默认选 MoviePilot 里的第一个。读不到存储设置时账号列表留空，表单照常打开。"""
+        try:
+            accounts = accounts_115()
+        except Exception as error:
+            logger.warning('【设置】读取 MoviePilot 的存储设置失败：%s', error)
+            accounts = []
+        defaults = dict(DEFAULTS, storage_115=accounts[0][0] if accounts else '')
+        return build_form(accounts), defaults
 
     def _live_inputs(self):
         """汇总状态页和仪表盘共用的实时数据；数据库统计缓存 STATS_TTL 秒，避免大库下频繁全表统计。"""
@@ -358,13 +517,22 @@ class LocalMirror115(_PluginBase):
         return status, cached[3]
 
     def get_page(self):
-        """宿主获取插件详情页（状态页）。"""
+        """宿主获取插件详情页（状态页）；配置有误、插件没能启动时只显示原因。"""
         from .ui import build_page
+        problem = getattr(self, '_problem', '')
+        if problem or getattr(self, '_config', None) is None:
+            return [{'component': 'VAlert', 'props': {'type': 'error', 'variant': 'tonal',
+                                                      'text': problem or '插件还没有加载配置'}}]
         status, counts = self._live_inputs()
         repository = getattr(self, '_repository', None)
         notes = repository.note_counts() if repository else {}
         rows = repository.notable(limit=100) if repository else []
-        return build_page(self.__class__.__name__, self._config, status, counts, rows, notes)
+        page = build_page(self.__class__.__name__, self._config, status, counts, rows, notes)
+        warning = getattr(self, '_warning', '')
+        if warning:
+            page.insert(0, {'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal',
+                                                             'class': 'mb-3', 'text': warning}})
+        return page
 
     def get_dashboard_meta(self):
         """宿主获取可添加的仪表盘组件列表。"""
@@ -397,9 +565,9 @@ class LocalMirror115(_PluginBase):
         return Response(success=True, message='已开始刷新115目录快照')
 
     def stop_service(self):
-        """宿主停用或重载插件时调用：停止同步引擎。"""
-        engine = getattr(self, '_engine', None)
-        if engine is not None:
-            # 不在此发送汇总：本轮通知状态在进程内保留给重载后的引擎，且停止超时不代表已完成。
-            engine.stop()  # 是否立即停止由 stop() 记录日志
-            self._engine = None
+        """宿主停用、重载或卸载插件时调用：停止同步引擎、关闭数据仓库，并保存运行状态给同一进程内重载出的新实例。
+        正在上传的文件无法中断：它会传完，但不再读写数据库（MoviePilot 随后可能释放或删除插件的数据库），
+        由新实例的引擎重新列目录核对。不在此发送汇总：本轮汇总交给新实例接着发。"""
+        self._retire(getattr(self, '_engine', None))
+        self._engine, self._repository = None, None
+        self._save_runtime()

@@ -1,10 +1,10 @@
 """求片审批插件入口：生命周期、MoviePilot 事件、侧边栏整页与插件接口、定时任务。界面由 Vue 联邦组件渲染（dist/assets）。"""
 import time
-from typing import Any
 
 from apscheduler.triggers.interval import IntervalTrigger
-from fastapi import Body, Depends
+from fastapi import Depends, HTTPException
 
+from app import schemas
 from app.schemas.types import EventType
 from app.sdk.events import eventmanager
 from app.sdk.logging import logger
@@ -14,8 +14,11 @@ from app.sdk.security import verify_token
 from .core import ACTIVE, Addr, Settings, Store, default_config, media_label
 from .host import Host, media_key_of
 from .log import fmt
+from .models import (ApplySchemeBody, ConfigBody, ConfigData, DownloadBody, OverviewData, OwnerBody, OwnerView,
+                     PluginConfig, PreviewBody, PreviewData, RejectBody, RequestBody, RequesterBody, ResourcesData,
+                     RuleGroup, Scheme, SchemesBody, SchemesData, SearchBody, StatsData, SubscribeBody)
 from .service import Service
-from .web import WebApi, fail, ok
+from .web import WebApi, WebError, ok
 
 DEFAULTS = default_config()
 
@@ -42,7 +45,7 @@ class MediaRequest(_PluginBase):
     plugin_name = '求片审批'
     plugin_desc = '通过消息机器人求片，管理员审批后下载或订阅'
     plugin_icon = 'https://raw.githubusercontent.com/Smart-zsw/MoviePilot-Plugins/main/icons/mediarequest.png'
-    plugin_version = '1.0.0'
+    plugin_version = '1.0.1'
     plugin_author = 'Smart-zsw'
     author_url = 'https://github.com/Smart-zsw'
     plugin_config_prefix = 'mediarequest_'
@@ -55,9 +58,10 @@ class MediaRequest(_PluginBase):
         merged.update(config or {})
         try:
             settings = Settings.parse(merged)
-        except ValueError as error:
+        except ValueError as error:  # 不抛出：插件要能正常加载，管理员才能在设置页改回来
             logger.error(fmt('启动', '设置有误，插件未启动', str(error)))
-            raise
+            self._pause()
+            return
         if getattr(self, '_store', None) is None:
             self._store = Store(lambda: self.get_data('state'), lambda data: self.save_data('state', data))
         self._store.closed = False
@@ -66,13 +70,14 @@ class MediaRequest(_PluginBase):
             service.settings = settings
         self._store.touch()  # 设置变了（前缀、通知默认值），页面要重新取
         if not settings.enabled:
-            self._active = False
+            self._pause()
             logger.info(fmt('启动', '插件未启用'))
             return
         if service is None:
             # 插件 ID 用实际类名：MoviePilot 的插件分身会改类名，按钮回调与链接都要指向分身自己
-            self._service = Service(Host(self.post_message, self.__class__.__name__), self._store, settings,
-                                    time.time, logger)
+            self._service = Service(Host(self.post_message, self.chain.post_medias_message, self.__class__.__name__),
+                                    self._store, settings, time.time, logger)
+        self._service.host.open()
         self._web = WebApi(self._service)
         self._active = True
         data = self._store.data
@@ -139,9 +144,9 @@ class MediaRequest(_PluginBase):
         return {'cols': 12, 'md': 6}, {'refresh': 30, 'border': True, 'title': '求片审批',
                                        'subtitle': '求片流水线与待处理'}, None
 
-    def stop_service(self):
-        """停用或重载时调用：先把还在合并等待中的入库通知发出（内存里的缓冲重载后就没了），
-        再关闭数据仓库，之后旧实例的后台线程不能再用旧快照覆盖新实例写入的数据。"""
+    def _pause(self):
+        """停止处理（在设置里停用、设置有误，或停用、重载插件）：先把还在合并等待中的入库通知交给发送队列
+        （内存里的缓冲之后就没了），之后不再开后台线程。"""
         service = getattr(self, '_service', None)
         if service is not None and getattr(self, '_active', False):
             try:
@@ -149,6 +154,12 @@ class MediaRequest(_PluginBase):
             except Exception as error:
                 logger.warning(fmt('停止', '发出待合并的入库通知失败', str(error)))
         self._active = False
+        if service is not None:
+            service.host.shutdown()
+
+    def stop_service(self):
+        """停用或重载时调用：停止处理并关闭数据仓库，旧实例还在跑的后台任务不能再用旧数据覆盖新实例写入的。"""
+        self._pause()
         if getattr(self, '_store', None) is not None:
             self._store.closed = True
 
@@ -161,152 +172,147 @@ class MediaRequest(_PluginBase):
     # ---------- 插件接口 ----------
 
     def get_api(self):
-        """插件页面使用的接口；全部要求登录，并在接口内只允许超级管理员。"""
-        routes = [('/overview', self.api_overview, 'GET', '页面首屏数据'),
-                  ('/stats', self.api_stats, 'GET', '状态面板统计'),
-                  ('/resources', self.api_resources, 'GET', '资源搜索结果'),
-                  ('/schemes', self.api_schemes, 'GET', '规则方案与编辑器选项'),
-                  ('/preset', self.api_preset, 'GET', '按预设生成方案'),
-                  ('/config', self.api_config, 'GET', '读取设置'),
-                  ('/config/check', self.api_check_config, 'POST', '校验并规范化设置（保存由 MoviePilot 完成）'),
-                  ('/search', self.api_search, 'POST', '搜索资源'),
-                  ('/apply_scheme', self.api_apply_scheme, 'POST', '换方案重新排序'),
-                  ('/preview', self.api_preview, 'POST', '预览未保存的方案'),
-                  ('/download', self.api_download, 'POST', '下载资源'),
-                  ('/subscribe', self.api_subscribe, 'POST', '建订阅'),
-                  ('/reject', self.api_reject, 'POST', '拒绝请求'),
-                  ('/close', self.api_close, 'POST', '结束请求'),
-                  ('/requester', self.api_requester, 'POST', '求片人操作'),
-                  ('/owner', self.api_owner, 'POST', '管理员聊天账号操作'),
-                  ('/bind', self.api_bind, 'POST', '换管理员绑定码'),
-                  ('/schemes', self.api_save_schemes, 'POST', '保存规则方案')]
-        return [{'path': path, 'endpoint': endpoint, 'methods': [method], 'auth': 'bear', 'summary': summary}
-                for path, endpoint, method, summary in routes]
+        """插件页面使用的接口：都要求登录且只允许超级管理员，响应统一为 schemas.Response 并声明数据模型。"""
+        def route(path, endpoint, method, summary, data=None):
+            return {'path': path, 'endpoint': endpoint, 'methods': [method], 'auth': 'bear', 'summary': summary,
+                    'response_model': schemas.Response[data]}
+        return [route('/overview', self.api_overview, 'GET', '工作台首屏数据', OverviewData),
+                route('/stats', self.api_stats, 'GET', '状态面板统计', StatsData),
+                route('/resources', self.api_resources, 'GET', '资源搜索结果', ResourcesData),
+                route('/schemes', self.api_schemes, 'GET', '规则方案与编辑器选项', SchemesData),
+                route('/rule_groups', self.api_rule_groups, 'GET', 'MoviePilot 优先级规则组', list[RuleGroup]),
+                route('/preset', self.api_preset, 'GET', '按预设生成方案', Scheme),
+                route('/config', self.api_config, 'GET', '读取设置', ConfigData),
+                route('/config/check', self.api_check_config, 'POST', '校验并规范化设置（保存由 MoviePilot 完成）',
+                      PluginConfig),
+                route('/search', self.api_search, 'POST', '搜索资源'),
+                route('/apply_scheme', self.api_apply_scheme, 'POST', '换方案重新排序或重新搜索'),
+                route('/preview', self.api_preview, 'POST', '预览未保存的方案', PreviewData),
+                route('/download', self.api_download, 'POST', '下载资源'),
+                route('/subscribe', self.api_subscribe, 'POST', '建订阅'),
+                route('/reject', self.api_reject, 'POST', '拒绝请求'),
+                route('/close', self.api_close, 'POST', '结束请求'),
+                route('/requester', self.api_requester, 'POST', '求片人操作'),
+                route('/owner', self.api_owner, 'POST', '管理员聊天账号操作', OwnerView),
+                route('/bind', self.api_bind, 'POST', '生成管理员绑定码'),
+                route('/schemes', self.api_save_schemes, 'POST', '保存规则方案', list[Scheme])]
 
     @staticmethod
-    def _admin_or_fail(user):
-        """不是超级管理员时返回失败响应，是则返回 None。"""
-        return None if getattr(user, 'super_user', False) else fail('只有管理员可以操作')
+    def _require_admin(user):
+        """不是超级管理员时返回 403。"""
+        if not getattr(user, 'super_user', False):
+            raise HTTPException(status_code=403, detail='只有管理员可以操作')
 
-    def _web_or_fail(self, user):
-        """校验超级管理员并返回页面接口；不满足时返回失败响应。"""
-        denied = self._admin_or_fail(user)
-        if denied:
-            return None, denied
+    def _call(self, user, handle):
+        """校验管理员后调用页面接口。插件未启用（503）、请求本身不成立（找不到、参数不对）时返回对应的 HTTP 状态码；
+        请求成立但流程上做不了（已被别人处理等）时返回 success=false 和原因。"""
+        self._require_admin(user)
         if not self._running():
-            return None, fail('插件未启用')
-        return self._web, None
+            raise HTTPException(status_code=503, detail='插件未启用')
+        try:
+            return schemas.Response(**handle(self._web))
+        except WebError as error:
+            raise HTTPException(status_code=error.status, detail=error.message)
 
     @staticmethod
     def _actor(user):
         """页面操作者在日志与请求记录里的名字。"""
         return '%s（网页）' % (getattr(user, 'username', None) or '管理员')
 
-    def api_overview(self, since: str = '', user=Depends(verify_token)) -> Any:
-        """页面首屏数据；since 是页面上次拿到的数据版本，没变时只回“没变”。"""
-        web, error = self._web_or_fail(user)
-        return error or web.overview(time.time(), since)
+    def api_overview(self, since: str = '', user: schemas.TokenPayload = Depends(verify_token)):
+        """工作台首屏数据；since 是页面上次拿到的数据版本，没变时只回“没变”。"""
+        return self._call(user, lambda web: web.overview(time.time(), since))
 
-    def api_stats(self, since: str = '', user=Depends(verify_token)) -> Any:
+    def api_stats(self, since: str = '', user: schemas.TokenPayload = Depends(verify_token)):
         """状态面板统计；since 是页面上次拿到的统计版本，没变时只回“没变”。"""
-        web, error = self._web_or_fail(user)
-        return error or web.stats(time.time(), since)
+        return self._call(user, lambda web: web.stats(time.time(), since))
 
-    def api_resources(self, rid: int, keyword: str = '', dropped: bool = False, user=Depends(verify_token)) -> Any:
-        """资源搜索结果；dropped 为真时返回被规则排除的资源。"""
-        web, error = self._web_or_fail(user)
-        return error or web.resources(rid, keyword, dropped)
+    def api_resources(self, rid: int, keyword: str = '', dropped: bool = False,
+                      user: schemas.TokenPayload = Depends(verify_token)):
+        """资源搜索结果；dropped 为真时返回被规则排除的资源，带 keyword 时只返回命中的序号。"""
+        return self._call(user, lambda web: web.resources(rid, keyword, dropped))
 
-    def api_schemes(self, only: str = '', user=Depends(verify_token)) -> Any:
-        """规则方案与编辑器选项；only=rule_groups 时只返回 MoviePilot 的规则组（订阅对话框只要这个）。"""
-        web, error = self._web_or_fail(user)
-        if error:
-            return error
+    def _rule_groups(self):
+        """MoviePilot 的优先级规则组；读取失败不影响编辑插件自己的规则。"""
         try:
-            groups = self._service.host.rule_groups()
-        except Exception as failure:  # 读取规则组失败不影响编辑插件自己的规则
+            return self._service.host.rule_groups()
+        except Exception as failure:
             logger.warning(fmt('规则', '读取 MoviePilot 规则组失败', str(failure)))
-            groups = []
-        return ok({'rule_groups': groups}) if only == 'rule_groups' else web.schemes(groups)
+            return []
 
-    def api_preset(self, key: str, user=Depends(verify_token)) -> Any:
+    def api_schemes(self, user: schemas.TokenPayload = Depends(verify_token)):
+        """规则方案与编辑器选项。"""
+        return self._call(user, lambda web: web.schemes(self._rule_groups()))
+
+    def api_rule_groups(self, user: schemas.TokenPayload = Depends(verify_token)):
+        """MoviePilot 的优先级规则组（订阅对话框用）。"""
+        return self._call(user, lambda web: ok(self._rule_groups()))
+
+    def api_preset(self, key: str, user: schemas.TokenPayload = Depends(verify_token)):
         """按预设生成方案。"""
-        web, error = self._web_or_fail(user)
-        return error or web.new_preset(key)
+        return self._call(user, lambda web: web.new_preset(key))
 
-    def api_config(self, user=Depends(verify_token)) -> Any:
-        """读取设置。"""
-        return self._admin_or_fail(user) or ok({'config': self._config_values(), 'meta': WebApi.settings_meta()})
+    def api_config(self, user: schemas.TokenPayload = Depends(verify_token)):
+        """读取设置（插件停用时也能读，设置页才能打开）。"""
+        self._require_admin(user)
+        return schemas.Response(success=True, data={'config': self._config_values(), 'meta': WebApi.settings_meta()})
 
-    def api_check_config(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
-        """校验页面提交的设置，返回规范化后的完整配置（数字取整并限制在有效范围，超出时报错）。
+    def api_check_config(self, body: ConfigBody, user: schemas.TokenPayload = Depends(verify_token)):
+        """校验页面提交的设置，返回规范化后的完整配置；超出范围等错误返回 422。
         页面随后交给 MoviePilot 的标准保存接口，由宿主负责启停事件处理、定时任务与侧边栏。"""
-        denied = self._admin_or_fail(user)
-        if denied:
-            return denied
+        self._require_admin(user)
         config = self._config_values()
-        config.update({k: v for k, v in (body.get('config') or {}).items() if k in DEFAULTS})
+        config.update({k: v for k, v in body.config.items() if k in DEFAULTS})
         try:
-            return ok(Settings.normalize(config))
+            return schemas.Response(success=True, data=Settings.normalize(config))
         except ValueError as error:
-            return fail(str(error))
+            raise HTTPException(status_code=422, detail=str(error))
 
-    def api_search(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_search(self, body: SearchBody, user: schemas.TokenPayload = Depends(verify_token)):
         """搜索资源。"""
-        web, error = self._web_or_fail(user)
-        return error or web.search(body.get('rid'), body.get('scheme_id'), self._actor(user))
+        return self._call(user, lambda web: web.search(body.rid, body.scheme_id, self._actor(user)))
 
-    def api_apply_scheme(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
-        """换方案重新排序。"""
-        web, error = self._web_or_fail(user)
-        return error or web.apply_scheme(body.get('rid'), body.get('scheme_id'), self._actor(user))
+    def api_apply_scheme(self, body: ApplySchemeBody, user: schemas.TokenPayload = Depends(verify_token)):
+        """换方案：规则组相同时重新排序，不同时重新搜索。"""
+        return self._call(user, lambda web: web.apply_scheme(body.rid, body.scheme_id, self._actor(user)))
 
-    def api_preview(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_preview(self, body: PreviewBody, user: schemas.TokenPayload = Depends(verify_token)):
         """预览未保存的方案。"""
-        web, error = self._web_or_fail(user)
-        return error or web.preview(body.get('rid'), body.get('scheme') or {})
+        return self._call(user, lambda web: web.preview(body.rid, body.scheme))
 
-    def api_download(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_download(self, body: DownloadBody, user: schemas.TokenPayload = Depends(verify_token)):
         """下载资源。"""
-        web, error = self._web_or_fail(user)
-        return error or web.download(body.get('rid'), body.get('index'), self._actor(user))
+        return self._call(user, lambda web: web.download(body.rid, body.index, self._actor(user)))
 
-    def api_subscribe(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_subscribe(self, body: SubscribeBody, user: schemas.TokenPayload = Depends(verify_token)):
         """建订阅。"""
-        web, error = self._web_or_fail(user)
-        return error or web.subscribe(body.get('rid'), body.get('seasons'), body.get('params'), body.get('enable'),
-                                      self._actor(user))
+        return self._call(user, lambda web: web.subscribe(body.rid, body.seasons, body.params.model_dump(), body.enable,
+                                                          self._actor(user)))
 
-    def api_reject(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_reject(self, body: RejectBody, user: schemas.TokenPayload = Depends(verify_token)):
         """拒绝请求。"""
-        web, error = self._web_or_fail(user)
-        return error or web.reject(body.get('rid'), body.get('reason'), self._actor(user))
+        return self._call(user, lambda web: web.reject(body.rid, body.reason, self._actor(user)))
 
-    def api_close(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_close(self, body: RequestBody, user: schemas.TokenPayload = Depends(verify_token)):
         """结束请求。"""
-        web, error = self._web_or_fail(user)
-        return error or web.close(body.get('rid'), self._actor(user))
+        return self._call(user, lambda web: web.close(body.rid, self._actor(user)))
 
-    def api_requester(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_requester(self, body: RequesterBody, user: schemas.TokenPayload = Depends(verify_token)):
         """求片人操作。"""
-        web, error = self._web_or_fail(user)
-        return error or web.requester(body.get('key'), body.get('action'), body.get('name'), body.get('notices'),
-                                      self._actor(user))
+        return self._call(user, lambda web: web.requester(body.key, body.action, body.name, body.notices,
+                                                          self._actor(user)))
 
-    def api_owner(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_owner(self, body: OwnerBody, user: schemas.TokenPayload = Depends(verify_token)):
         """管理员聊天账号：解除绑定或改名。"""
-        web, error = self._web_or_fail(user)
-        return error or web.owner(body.get('action'), body.get('name'), body.get('key'), self._actor(user))
+        return self._call(user, lambda web: web.owner(body.action, body.name, body.key, self._actor(user)))
 
-    def api_bind(self, user=Depends(verify_token)) -> Any:
+    def api_bind(self, user: schemas.TokenPayload = Depends(verify_token)):
         """生成新的管理员绑定码。"""
-        web, error = self._web_or_fail(user)
-        return error or web.renew_bind(time.time())
+        return self._call(user, lambda web: web.renew_bind(time.time()))
 
-    def api_save_schemes(self, body: dict = Body(default_factory=dict), user=Depends(verify_token)) -> Any:
+    def api_save_schemes(self, body: SchemesBody, user: schemas.TokenPayload = Depends(verify_token)):
         """保存规则方案。"""
-        web, error = self._web_or_fail(user)
-        return error or web.save_schemes(body.get('schemes'), self._actor(user))
+        return self._call(user, lambda web: web.save_schemes(body.schemes, self._actor(user)))
 
     # ---------- MoviePilot 事件 ----------
 

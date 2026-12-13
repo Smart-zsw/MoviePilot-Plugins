@@ -3,13 +3,14 @@ import { onMounted } from 'vue'
 import { useHost } from '../utils'
 import SettingsForm from './SettingsForm.vue'
 
+// 宿主还会传入本插件用不到的属性（sourcePluginId 等），不往根元素上落
+defineOptions({ inheritAttrs: false })
 const props = defineProps({
-  initialConfig: { type: Object, default: () => ({}) },
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: 'MediaRequest' },
   hostSdk: { type: Object, default: null },
 })
-const emit = defineEmits(['layout', 'close'])
+const emit = defineEmits(['layout', 'close', 'save'])
 const host = useHost(props)
 
 onMounted(() => emit('layout', { maxWidth: '64rem' }))
@@ -25,8 +26,7 @@ onMounted(() => emit('layout', { maxWidth: '64rem' }))
       </template>
     </VCardItem>
     <VCardText>
-      <SettingsForm :api="api" :plugin-id="pluginId" @notify="host.notify" />
+      <SettingsForm :api="api" :plugin-id="pluginId" host-saves @notify="host.notify" @submit="config => emit('save', config)" />
     </VCardText>
-    <VSnackbar v-model="host.fallback.show" :color="host.fallback.color" timeout="3000" location="top">{{ host.fallback.text }}</VSnackbar>
   </VCard>
 </template>

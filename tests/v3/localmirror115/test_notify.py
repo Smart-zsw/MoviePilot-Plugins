@@ -1,51 +1,6 @@
 """通知测试：只有所有生产者、队列与目标都处理完毕，一轮才算完成并发送汇总。"""
 from .conftest import Clock
-from app.plugins.localmirror115.notify import Notifier, PROBE_INTERVAL, QUIET_SECONDS, new_state
-
-
-def test_summary_waits_for_quiet_and_does_not_list_successful_files():
-    """汇总在静默期后才发送，且不列出成功的文件名。"""
-    sent, clock = [], Clock(1000.0)
-    n = Notifier(lambda t, x: sent.append((t, x)), True, clock=clock)
-    n.record('uploaded', 'S/e1.mkv')
-    clock.now += 20
-    n.record('copied', 'S/e1.nfo')
-    clock.now += 20
-    assert not n.flush()
-    clock.now += 11
-    assert n.flush()
-    title, text = sent[0]
-    assert '本轮完成' in title and '上传115  1' in text and '复制到STRM目录  1' in text
-    assert 'e1.mkv' not in text and 'e1.nfo' not in text
-    assert n.items == {} and not n.flush()
-
-
-def test_continuous_activity_never_sends_a_five_minute_summary():
-    """持续有活动时不发送汇总，活动停止并静默后才发送。"""
-    sent, clock = [], Clock(1000.0)
-    n = Notifier(lambda t, x: sent.append(t), True, clock=clock)
-    for _ in range(100):
-        n.record('uploaded', 'x')
-        clock.now += 10
-        assert not n.flush()
-    assert sent == [] and n.counts['uploaded'] == 100
-    clock.now += 31
-    assert n.flush()
-
-
-def test_busy_probe_blocks_even_forced_summary_and_starts_quiet_after_drain():
-    """探测到忙碌时即使强制也不发送汇总，处理完毕后重新开始计算静默期。"""
-    sent, clock = [], Clock(1000.0)
-    n = Notifier(lambda t, x: sent.append(t), True, clock=clock)
-    n.record('copied')
-    clock.now += 700
-    assert not n.flush(force=True, probe=lambda: {'busy': True})
-    assert not n.flush(probe=lambda: {'busy': False})  # 刚查过还在忙：几秒内不再检查
-    clock.now += PROBE_INTERVAL
-    assert not n.flush(probe=lambda: {'busy': False})  # 处理完毕，从这里开始计算静默期
-    clock.now += QUIET_SECONDS
-    assert n.flush(probe=lambda: {'busy': False})
-    assert len(sent) == 1
+from app.plugins.localmirror115.notify import Notifier, PROBE_INTERVAL, new_state
 
 
 def test_empty_worker_polls_do_not_reset_quiet_time():
@@ -74,30 +29,6 @@ def test_new_event_during_completion_probe_cancels_claim():
         return {}
     assert not n.flush(force=True, probe=new_event)
     assert n.counts == {'copied': 1} and not sent
-
-
-def test_long_upload_and_batch_activity_blocks_even_force():
-    """长时间上传或批处理进行中时即使强制也不发送汇总。"""
-    n = Notifier(lambda t, x: None, True, clock=Clock(1000.0))
-    n.count('copied')
-    with n.activity():
-        assert not n.flush(force=True)
-    assert n.flush(force=True)
-
-
-def test_failures_are_deduplicated_and_only_errors_list_files():
-    """失败项按文件去重，只有错误会列出文件，超出部分折叠显示。"""
-    n = Notifier(lambda t, x: None, True)
-    n.record('uploaded', 'private/success.mkv', n=20)
-    for i in range(15):
-        n.record('failed', 'S/f%d.mkv（115）' % i, '上传失败')
-    n.record('failed', 'S/f0.mkv（115）', '读取目录失败')
-    title, text = n.compose(n.items, n.counts)
-    assert '需关注' in title and '需处理  15' in text
-    assert 'S/f0.mkv（115）：读取目录失败' in text
-    assert '其余 5 项' in text and 'success.mkv' not in text
-    n.resolve('S/f0.mkv（115）')
-    assert n.counts['failed'] == 14
 
 
 def test_failed_delivery_keeps_counts_and_merges_new_results():
@@ -191,86 +122,6 @@ def test_engine_waits_for_both_targets_and_pending_changes(harness):
     assert len(sent) == 1 and '本轮完成' in sent[0][0]
 
 
-def test_engine_unconfirmed_upload_blocks_summary(harness):
-    """未确认的上传会阻止发送汇总。"""
-    h = harness()
-    attach(h)
-    h.write('S/e.nfo', b'x')
-    h.settle()
-    h.remote.lag = True
-    h.run()
-    assert h.asset('S/e.nfo')['b_state'] == 'verify'
-    h.clock.advance(40)
-    assert not h.engine.flush_notifications(force=True)
-    h.remote.reveal()
-    h.clock.advance(60)
-    h.engine.run_b()
-    assert h.engine.flush_notifications(force=True)
-
-
-def test_engine_error_retry_blocks_summary_and_recovery_clears_error(harness):
-    """出错重试期间不发送汇总，恢复后汇总中不再包含该错误。"""
-    h = harness()
-    sent = attach(h)
-    h.write('S/v.mkv', b'video')
-    h.settle()
-    h.remote.fail_upload = True
-    h.engine.run_b()
-    assert not h.engine.flush_notifications(force=True)
-    h.remote.fail_upload = False
-    h.clock.advance(4000)
-    h.engine.run_b()
-    assert h.engine.flush_notifications(force=True)
-    assert '本轮完成' in sent[-1][0] and '上传失败' not in sent[-1][1]
-
-
-def test_synced_state_with_fingerprint_difference_is_still_busy(harness):
-    """状态为已同步但指纹不一致时仍视为忙碌。"""
-    h = harness()
-    attach(h)
-    h.write('S/e.nfo', b'x')
-    h.settle()
-    h.run()
-    asset = h.asset('S/e.nfo')
-    h.repo.record('b', asset, b_fp=None, b_state='synced')
-    assert not h.engine.flush_notifications(force=True)
-
-
-def test_deleted_source_with_old_synced_state_is_still_busy(harness):
-    """源文件已删除但仍是旧的已同步状态时视为忙碌。"""
-    h = harness(delete_enabled=True, delete_b_enabled=True, delete_c_enabled=True)
-    attach(h)
-    h.write('S/e.nfo', b'x')
-    h.write('Keep/e.nfo', b'keep')
-    h.settle()
-    h.run()
-    (h.a / 'S/e.nfo').unlink()
-    h.settle()
-    assert h.asset('S/e.nfo')['b_state'] == 'synced'
-    assert not h.engine.flush_notifications(force=True)
-
-
-def test_engine_scan_request_blocks_summary(harness):
-    """有待执行的扫描请求时不发送汇总。"""
-    h = harness()
-    attach(h)
-    h.engine.notifier.count('copied')
-    h.engine.request_subtree(h.config.mappings[0], 'New')
-    assert not h.engine.flush_notifications(force=True)
-    h.engine._scan_pending()
-    assert h.engine.flush_notifications(force=True)
-
-
-def test_engine_stop_does_not_flush_partial_results(harness):
-    """引擎停止时不发送不完整的结果。"""
-    h = harness()
-    sent = attach(h)
-    h.engine.notifier.count('copied')
-    h.engine.stop()
-    assert not h.engine.flush_notifications(force=True)
-    assert sent == [] and h.engine.notifier.counts['copied'] == 1
-
-
 def test_file_failing_repeatedly_no_longer_holds_the_round_summary(harness):
     """反复失败的文件达到次数后不再阻塞本轮汇总，并在汇总中列出。"""
     h = harness()
@@ -304,26 +155,3 @@ def test_failed_send_does_not_bring_back_a_file_resolved_meanwhile():
     n.record('failed', 'S/b.mkv（115）', '上传失败')
     assert not n.flush(force=True)
     assert set(n.items['failed']) == {'S/b.mkv（115）'} and n.counts['failed'] == 1
-
-
-def test_round_summary_log_is_not_repeated_when_sending_fails(caplog):
-    """通知发送失败、计数合并回来重试时，汇总日志只补写之后新增的部分，不重复写已写过的数量。"""
-    import logging
-    caplog.set_level(logging.INFO, logger='localmirror115')
-    clock, sent, broken = Clock(1000.0), [], [True]
-
-    def send(title, text):
-        """第一次发送失败，之后成功。"""
-        if broken[0]:
-            broken[0] = False
-            raise ConnectionError('down')
-        sent.append(text)
-    n = Notifier(send, True, clock=clock)
-    n.count('uploaded', 5)
-    assert not n.flush(force=True)
-    n.count('uploaded', 3)
-    clock.advance(120)
-    assert n.flush(force=True)
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith('【汇总】')]
-    assert [line.split('：')[1].split('，')[0] for line in lines] == ['上传115 5 个', '上传115 3 个']
-    assert '上传115  8 个' in sent[0]

@@ -1,14 +1,13 @@
-"""MoviePilot 对接层：只调用宿主给插件开放的公开接口（app.sdk.* 与 app.chain 的稳定门面）。"""
+"""MoviePilot 对接层：只调用宿主给插件开放的公开接口（app.sdk.*、app.chain 的稳定门面与 app.schemas）。"""
 import threading
-import time
 
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
 from app.chain.search import SearchChain
 from app.chain.subscribe import SubscribeChain
-from app.schemas.types import MediaType, MessageType
+from app.schemas import Message
+from app.schemas.types import MediaType, MessageType, NotificationChannel
 from app.sdk import queries
-from app.sdk.channel import NotificationChannel
 from app.sdk.config import settings
 from app.sdk.media import MetaInfo, build_media_key, resolve_media_identity
 from app.sdk.services import NotificationHelper, RuleHelper
@@ -17,9 +16,9 @@ from .core import media_label
 from .rules import resource_features
 
 _TYPES = {MediaType.MOVIE.value: MediaType.MOVIE, MediaType.TV.value: MediaType.TV}
-RECOGNIZE_TTL = 600  # 影片识别结果的缓存时间（秒）
-_RECOGNIZED = {}
-_RECOGNIZED_LOCK = threading.Lock()
+FOUND_LIMIT = 200    # 留给候选列表的识别结果超过这么多就清空重来
+# 后台任务同时运行的上限，按用途分开：识别、搜索、提交可能要几分钟，不能占住发消息的名额
+LANES = {'task': 8, 'send': 4}
 
 
 def media_dict(info):
@@ -33,7 +32,7 @@ def media_dict(info):
         return None
     poster = info.get_poster_image() if hasattr(info, 'get_poster_image') else getattr(info, 'poster_path', None)
     return {'key': key, 'source': getattr(source, 'value', source), 'id': str(media_id), 'type': mtype.value,
-            'title': info.title, 'year': info.year, 'poster': poster}
+            'title': info.title, 'year': info.year, 'poster': poster, 'link': getattr(info, 'detail_link', '') or ''}
 
 
 def media_key_of(info):
@@ -46,22 +45,44 @@ def media_key_of(info):
 class Host:
     """求片审批流程使用的 MoviePilot 能力。"""
 
-    def __init__(self, post, plugin_id):
-        """post 是插件基类的 post_message（会补上插件图标和默认链接）；plugin_id 是插件实际的类名（分身有自己的名字）。"""
+    def __init__(self, post, post_medias, plugin_id):
+        """post 是插件基类的 post_message（没给链接时补上插件页面的链接）；post_medias 是插件基类自带处理链的
+        post_medias_message（发影片候选列表，基类没有对应的发送方法）；plugin_id 是插件实际的类名（分身有自己的名字）。"""
         self._post = post
+        self._post_medias = post_medias
         self.plugin_id = plugin_id
+        self._found = {}  # 影片身份键 → 最近识别出的 MediaInfo，发候选列表时用
+        self._found_lock = threading.Lock()
+        self._gates = {lane: threading.BoundedSemaphore(limit) for lane, limit in LANES.items()}
+        self._closed = False
+        self._closed_lock = threading.Lock()
 
     # ---------- 消息 ----------
     def callback(self, data):
         """按钮回调数据；MoviePilot 把以 [PLUGIN]插件ID| 开头的回调交给对应插件。"""
         return '[PLUGIN]%s|%s' % (self.plugin_id, data)
 
-    def send(self, addr, title, text, buttons=None, image=None, reply=True):
-        """按渠道、通知实例和用户 ID 定向发送一条消息。reply 为真时回到对方发指令的会话（群里就地回复）；
-        为假时是给本人的通知，发到哪个会话由 MoviePilot 按该渠道的配置决定。"""
-        self._post(channel=NotificationChannel(addr.channel), title=title, text=text, image=image,
-                   userid=addr.userid, source=addr.source, buttons=buttons, save_history=False,
-                   original_chat_id=addr.chat if reply else None, delivery_kind='reply' if reply else None)
+    @staticmethod
+    def _target(addr, reply):
+        """定向发送的收件参数。reply 为真时回到对方发指令的会话（群里就地回复）；为假时是给本人的通知，
+        发到哪个会话由 MoviePilot 按该渠道的配置决定。"""
+        return {'channel': NotificationChannel(addr.channel), 'userid': addr.userid, 'source': addr.source,
+                'save_history': False, 'original_chat_id': addr.chat if reply else None,
+                'delivery_kind': 'reply' if reply else None}
+
+    def send(self, addr, title, text, buttons=None, image=None, link=None, reply=True):
+        """按渠道、通知实例和用户 ID 定向发送一条消息；link 是影片详情页时，点开消息就是它。"""
+        self._post(title=title, text=text, image=image, link=link, buttons=buttons, **self._target(addr, reply))
+
+    def send_medias(self, addr, title, medias):
+        """用 MoviePilot 自己的影片候选列表回复，title 是列表上方的说明：每部影片链到它来源的详情页（TMDB、豆瓣等），
+        企业微信是一组图文卡片，Telegram 等是带链接的片名。识别结果已不在时返回 False，由调用方改发文字。"""
+        with self._found_lock:
+            infos = [self._found.get(media['key']) for media in medias]
+        if not all(infos):
+            return False
+        self._post_medias(Message(title=title, **self._target(addr, True)), medias=infos)
+        return True
 
     def notify_admins(self, title, text, image=None, buttons=None, source=None, save_history=True):
         """以插件消息发出、不指定接收人，由 MoviePilot 按各渠道勾选的消息类型与规则投递给管理员；
@@ -74,42 +95,55 @@ class Host:
         """已启用的通知实例名称。"""
         return list(NotificationHelper().get_configs())
 
-    @staticmethod
-    def spawn(work):
-        """在后台线程执行耗时操作。"""
-        threading.Thread(target=work, name='MediaRequest', daemon=True).start()
+    def spawn(self, work, lane='task'):
+        """在后台线程执行耗时操作，同一用途（lane：task 识别搜索提交，send 发消息）同时运行的数量有上限，
+        多出的排队等。线程是守护线程，不会拖住 MoviePilot 退出。已经接下的任务（请求已标为处理中）都会做完；
+        插件停用后不再开线程，直接在当前线程里做（停用前已经在跑的任务要发的回复、通知）。"""
+        with self._closed_lock:
+            closed = self._closed
+        if closed:
+            return work()
+        gate = self._gates[lane]
+
+        def run():
+            with gate:
+                work()
+        threading.Thread(target=run, name='%s-%s' % (self.plugin_id, lane), daemon=True).start()
+
+    def open(self):
+        """插件启用时允许再开线程。"""
+        with self._closed_lock:
+            self._closed = False
+
+    def shutdown(self):
+        """插件停用或重载时调用：之后不再开新线程；已经在跑或排队的任务做完后线程退出。"""
+        with self._closed_lock:
+            self._closed = True
 
     # ---------- 影片 ----------
-    @staticmethod
-    def search_media(keyword):
-        """识别片名：返回（解析出的季号或 None，影片字典列表）。"""
+    def search_media(self, keyword):
+        """识别片名：返回（解析出的季号或 None，影片字典列表）；识别出的 MediaInfo 留一份给候选列表用。"""
         meta, medias = MediaChain().search(keyword)
         season = getattr(meta, 'begin_season', None) if meta else None
         found, seen = [], set()
-        for info in medias or []:
-            media = media_dict(info)
-            if media and media['key'] not in seen:
-                seen.add(media['key'])
-                found.append(media)
+        with self._found_lock:
+            if len(self._found) > FOUND_LIMIT:
+                self._found.clear()
+            for info in medias or []:
+                media = media_dict(info)
+                if media and media['key'] not in seen:
+                    seen.add(media['key'])
+                    found.append(media)
+                    self._found[media['key']] = info
         return season, found
 
     @staticmethod
     def _recognize(media):
-        """按影片身份识别出 MediaInfo。结果缓存一会儿：搜索、换方案重搜、建多季订阅会对同一部片反复识别。"""
-        key = (media.get('source'), media.get('id'), media.get('type'))
-        now = time.time()
-        with _RECOGNIZED_LOCK:
-            cached = _RECOGNIZED.get(key)
-            if cached and cached[0] > now:
-                return cached[1]
+        """按影片身份识别出 MediaInfo（MoviePilot 自带识别缓存，搜索、换方案重搜、建多季订阅反复识别同一部片不会重复请求）。"""
         info = MediaChain().recognize_media(mtype=_TYPES.get(media.get('type')), media_source=media.get('source'),
                                             media_id=media.get('id'))
         if info is None:
             raise RuntimeError('无法识别《%s》' % media.get('title'))
-        with _RECOGNIZED_LOCK:
-            for stale in [k for k, (expires, _) in _RECOGNIZED.items() if expires <= now]:
-                _RECOGNIZED.pop(stale, None)
-            _RECOGNIZED[key] = (now + RECOGNIZE_TTL, info)
         return info
 
     @staticmethod
@@ -164,7 +198,8 @@ class Host:
         info = self._recognize(media)
         _, no_exists = self._no_exists(info, season)
         # 规则组原样传列表：传 None 时 MoviePilot 会改用系统的搜索过滤规则组，空列表才是不过滤
-        contexts = SearchChain().process(mediainfo=info, no_exists=no_exists or None, rule_groups=list(rule_groups or []))
+        contexts = SearchChain().process(mediainfo=info, no_exists=no_exists or None,
+                                         rule_groups=list(rule_groups or []))
         is_tv = info.type == MediaType.TV
         return [(resource_features(c.torrent_info, c.meta_info, is_tv), c) for c in contexts or []]
 
@@ -178,11 +213,10 @@ class Host:
     def subscribe(self, media, season, username, params=None, enable=False):
         """建订阅：返回（订阅 ID，实际状态，错误）。enable 为假时建成暂停状态；params 为站点、规则组、包含排除等订阅参数。"""
         info = self._recognize(media)
-        options = {k: v for k, v in (params or {}).items() if v not in (None, '', [])}
         sid, message = SubscribeChain().add(
             title=info.title, year=info.year, mtype=info.type, season=season, username=username, message=False,
             exist_ok=True, media_source=media.get('source'), media_id=media.get('id'),
-            state='N' if enable else 'S', **options)  # N：MoviePilot 会对新订阅先做一次全站搜索
+            state='N' if enable else 'S', **(params or {}))  # N：MoviePilot 会对新订阅先做一次全站搜索
         if not sid:
             return None, None, message
         snapshot = queries.get_subscription(sid)
