@@ -273,7 +273,7 @@ class LocalMirror115(_PluginBase):
     plugin_name = '本地115镜像'
     plugin_desc = '本地媒体库实时同步到115，并把非视频文件复制到STRM目录'
     plugin_icon = 'https://raw.githubusercontent.com/Smart-zsw/MoviePilot-Plugins/main/icons/localmirror115.png'
-    plugin_version = '1.0.3'
+    plugin_version = '1.0.4'
     plugin_author = 'Smart-zsw'
     author_url = 'https://github.com/Smart-zsw'
     plugin_config_prefix = 'localmirror115_'
@@ -488,9 +488,8 @@ class LocalMirror115(_PluginBase):
         engine = getattr(self, '_engine', None)
         if engine is not None and self._config.transfer_event_enabled:
             path = transfer_target(event)
-            if path:
-                if not engine.hint(path, 'moviepilot'):
-                    logger.info('【监控】该路径不在任何映射的本地目录下，忽略：%s', path)
+            if path and not engine.hint(path, 'moviepilot'):
+                logger.info('【监控】该路径不在任何映射的本地目录下，忽略：%s', path)
 
     def get_form(self):
         """宿主获取配置表单与默认值；115账号默认选 MoviePilot 里的第一个。读不到存储设置时账号列表留空，表单照常打开。"""

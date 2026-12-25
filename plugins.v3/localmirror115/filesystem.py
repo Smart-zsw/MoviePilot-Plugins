@@ -21,9 +21,9 @@ LOCAL_FUSE = ('fuse.shfs', 'fuse.mergerfs', 'fuseblk')  # Unraid 阵列、merger
 def mount_types(paths):
     """返回 {路径: 所在挂载的文件系统类型}（/proc/self/mountinfo 只读一次）；无法确定时为 None。"""
     try:
-        lines = open('/proc/self/mountinfo', encoding='utf-8', errors='replace').read().splitlines()
+        lines = Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
-        return {path: None for path in paths}
+        return dict.fromkeys(paths)
     mounts = []
     for line in lines:
         left, _, right = line.partition(' - ')

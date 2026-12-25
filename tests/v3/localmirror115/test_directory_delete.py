@@ -20,9 +20,7 @@ def setup(harness, names=('Show/a.mkv', 'Show/Season 1/b.nfo'), **options):
 def vanished(h, relative='Show'):
     """删除源目录并完成事件稳定，不依赖全量扫描确认。"""
     shutil.rmtree(h.a / relative)
-    h.engine.scan_subtree(h.config.mappings[0], relative)
-    h.clock.advance(2)
-    h.engine.tick()  # 依靠事件确认缺失，无需全量扫描确认
+    h.rescan(relative)
 
 
 def deleted(h):
@@ -106,19 +104,18 @@ def test_unknown_contents_fall_back_without_deleting_them(harness, extra):
 
 @pytest.mark.parametrize('idless', ['tree', 'pending'])
 def test_idless_rows_never_guess_same_name_size(harness, idless):
-    """记录缺少 fileid 时不凭同名同大小认定归属，不整目录删除。"""
+    """记录缺少 fileid、115 上又有多个同名同大小的副本时无法认定归属，不整目录删除，也不删其中任何一个。"""
     h = setup(harness, ('Show/a.mkv', 'Show/b.mkv'))
     row = h.asset('Show/a.mkv')
     fields = dict(b_fileid=None)
     if idless == 'pending':
         fields['b_pending'] = {'fp': row['a_fp'], 'at': h.clock(), 'fileid': None}
-    else:
-        h.remote.put('/media/tv/Show/a.mkv', 4)  # 同名同大小的文件不能证明归属
+    h.remote.put('/media/tv/Show/a.mkv', 4)
     h.repo.record('b', row, **fields)
     vanished(h)
     process(h)
     assert not ops(h, 'delete_dir')
-    assert h.remote.copies('/media/tv/Show/a.mkv')
+    assert len(h.remote.copies('/media/tv/Show/a.mkv')) == 2
     assert not h.remote.copies('/media/tv/Show/b.mkv')
     assert h.asset('Show/a.mkv')['b_note'] == 'directory_identity_unconfirmed'
 

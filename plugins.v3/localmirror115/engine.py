@@ -10,6 +10,7 @@ from functools import wraps
 import copy
 import json
 import os
+import re
 import threading
 import time
 import types
@@ -22,10 +23,12 @@ except ImportError:  # 非 Linux/macOS：退回进程内的线程锁
 from .adapters import (CookieDeleter, RemoteUnknown, RemoteConflict, RateLimiter, Stopped, describe,
                        tree_export_available)
 from .remote_index import RemoteIndex
+from .upload_queue import UploadQueue
 from .directory_delete import process_deleted_directories
 from .notify import Notifier, new_state
 from .filesystem import ReadOnlyFilesystem, LocalOutput, Observation, OutputError, is_network_fs, mount_types
-from .persistence import FINAL, b_unseen, owned_ids, stable, tree_adopted
+from .persistence import (FINAL, b_unseen, claimed, lost_note, lost_sizes, owned_ids, stable, unanswered,
+                          upload_marker)
 from .log import (logger, fmt, where, size_text, note_label, error_detail, duration_text, took_text, mappings_text,
                   MODE_LABEL, TARGET_LABEL, TARGET_PLACE)
 
@@ -106,6 +109,7 @@ WORK_BATCH = 1000       # 工作线程每次从队列取出的文件数
 PLANNED_RECHECK = 86400  # 未变化的计划（试运行、开关关闭）两次复查之间的秒数
 RATE_WINDOW = 120  # 估算实时速度/剩余时间所用的已完成工作时间窗口（秒）
 MAX_UNCONFIRMED_UPLOADS = 3
+MAX_HIDDEN_DELETES = 3   # 已知 id、始终没出现在列表里的副本，按 id 删除不成功时最多试几次
 NO_OP_PLANS = ('would_adopt_existing', 'would_adopt_identical', 'would_reconfirm_existing')  # 计划中目标已有相同文件
 AUDIT_SUSPECT = 500     # 快照核对中已同步却不在快照里的文件超过此数，视快照可疑，不据此重传
 BIG_UPLOAD = 1 << 30     # 不小于此大小（1 GB）的文件开始上传时也记一笔，便于看出哪些大文件正在上传
@@ -116,6 +120,12 @@ CLOCK_HOLD = 600         # 时钟跳变后暂停删除的秒数
 WATCH_RETRY_MAX = 600    # 实时监控出错后重试的最长间隔秒数
 SCAN_RETRY = 600        # 全量扫描未完成时，隔多少秒自动重新扫描（只读本地，不访问115）
 DELETE_QUIET = 30       # 本地连续删除停下这么多秒后，再合并删除115上的对应文件
+SMALL_UPLOAD = 10 << 20  # 小于此大小（10 MB）的算小文件，见 is_small
+CONFIRM_BATCH = 20      # 攒够这么多个就确认
+CONFIRM_WAIT = 10       # 最早的一个等了这么多秒也确认
+LATE_COPY = 120         # 上传发出后这么多秒内，115列表里没有也可能只是索引还没跟上，删除时要再确认一次
+LEFTOVER_KEEP = 3600    # 删除后至少隔这么多秒的快照里仍没有出现，才不再跟踪可能迟到的上传副本
+SEASON_DIR = re.compile(r'(?i)season\b.*|s\d{1,3}|specials?|第.{1,4}季')  # 剧目录下的季目录
 DELETE_QUIET_MAX = 300  # 本地一直在删除时，单个文件最多等待的秒数
 
 
@@ -126,6 +136,11 @@ def encodable(relative):
     except UnicodeEncodeError:
         return False
     return True
+
+
+def is_small(asset):
+    """是否小文件（nfo、图片、字幕）：上传后攒一批再确认，多路上传时有一路优先传它们。"""
+    return asset['a_fp'].get('size', 0) < SMALL_UPLOAD
 
 
 def backoff(attempts):
@@ -161,8 +176,12 @@ class SyncEngine:
         self.subtree_lock = threading.Lock()
         self.subtrees = set()   # 等待局部扫描的（映射 key，相对目录）
         self.threads = []
-        self.listings = {}
-        self.listing_writes = {}  # 115目录 -> (插件写入次数, 最后写入时间)：列目录期间这个目录被写过时，结果不进缓存
+        self.listings = {}        # 115目录 -> (列出时间, 列表, 之后上传过的文件名)：对其他文件名，这份列表仍然有效
+        self.listing_writes = {}  # 115目录 -> (依次写过的文件名, 最后写入时间)；文件名为 None 表示整个目录作废
+        self.listing_lock = threading.Lock()  # 上面两项由多个上传线程同时更新
+        self.unconfirmed = []     # [(上传完成时间, 条目)]：已上传、等着凑一批确认的小文件
+        self.confirming = set()   # 上面这些和正在确认的条目 id：确认完之前不能再被取出来处理
+        self.confirm_lock = threading.Lock()
         self.busy = {'b': [], 'c': []}  # 正在处理的文件（并发上传时不止一个）
         self.unchanged_lock = threading.Lock()
         self.listing_cleanup_at = 0.0
@@ -175,6 +194,7 @@ class SyncEngine:
         self.settle = {m.key: max(config.settle_seconds, NETWORK_SETTLE) if is_network_fs(self.fstype[m.key])
                        else config.settle_seconds for m in config.mappings}  # 各映射的稳定观察秒数：网络盘更长
         self.unchanged = collections.Counter()  # (目标, 映射, 说明) -> 本批无需实际操作的文件数，批末汇总成一条日志
+        self.vanishing = {}  # (映射 key, 剧或电影的目录) -> (这阵连续删除开始的时间, 最近一次)
         self.last_absence = {}  # 映射 key -> 最近一次确认有文件消失的时间
         self.quieting = set()   # 正在等待本地删除停下的映射
         self.status_lock = threading.RLock()
@@ -201,6 +221,7 @@ class SyncEngine:
                                  export_lock=self.runtime.export_lock) if remote is not None else None
         self.prepared = threading.Event()
         self.index_requested = threading.Event()
+        self.index_waiting = False  # 快照线程正等着当前这批 115 处理结束
         self.index_force = False
         self.remote_audit = {}
         self.preparing = False
@@ -701,6 +722,10 @@ class SyncEngine:
                     self.last_absence.pop(key, None)
                 else:
                     self.last_absence[key] = previous
+            else:
+                self._note_vanishing(key, [task['relative'] for task, _, observation in items
+                                           if observation['status'] == 'missing_candidate'
+                                           and (key, task['relative']) in devices])
             changed = counts['new'] + counts['modified']
             if counts['removed'] or changed >= BIG_BATCH:  # 有文件消失（将要删除）或大批入库时才记
                 logger.info(fmt('发现', '[%s] %d 个文件有变化并已稳定，开始处理' % (key, changed + counts['removed']),
@@ -789,10 +814,16 @@ class SyncEngine:
         if jump < 0:
             self.scan_retry = {key: due + jump for key, due in self.scan_retry.items()}
         self.last_absence = {key: at + jump for key, at in self.last_absence.items()}
+        self.vanishing = {key: (start + jump, last + jump) for key, (start, last) in self.vanishing.items()}
         self.clock_hold_until = mono + CLOCK_HOLD
 
     def _error(self, target, asset, note, state='error', detail=''):
-        """记录一次处理失败并按退避安排重试；首次失败或冲突时发出通知。detail 为异常详情，只写日志。"""
+        """记录一次处理失败并按退避安排重试；首次失败或冲突时发出通知。detail 为异常详情，只写日志。
+        处理途中源文件已被删除或改动时不算失败：留给它的删除或新版本处理。"""
+        mapping = self.mapping_by_id.get(asset['mapping'])
+        if asset['a_state'] == 'present' and mapping is not None and not self._fresh(mapping, asset):
+            logger.info(fmt(TARGET_LABEL[target], '已跳过', '处理途中源文件被删除或改动', subject=where(asset)))
+            return self._defer(target, asset)
         attempts = asset[target + '_attempts'] + 1
         label, text = TARGET_LABEL[target], note_label(note)
         if state == 'conflict':
@@ -802,8 +833,10 @@ class SyncEngine:
                                '%s后自动重试' % duration_text(backoff(attempts)), subject=where(asset)))
         fields = {target + '_note': note, target + '_attempts': attempts,
                   target + '_next': self.clock() + backoff(attempts), 'updated_at': self.clock()}
-        if not (target == 'b' and asset.get('b_pending')):
-            fields[target + '_state'] = state  # 未确认的上传保留它自己的状态
+        pending = asset['b_pending']
+        if (target == 'c' or asset['a_state'] == 'missing' or not pending or unanswered(pending)
+                or pending.get('recheck')):
+            fields[target + '_state'] = state  # 已完成、等待确认的上传保留它自己的状态
         if not self.repository.record(target, asset, **fields):
             return
         self._last_error(target, note, relative=asset['relative'])
@@ -820,12 +853,14 @@ class SyncEngine:
             self.status['last_error'] = dict(extra, target=target, note=note, at=self.clock())
 
     def _resolve_notice(self, target, asset):
-        """曾经失败的条目已同步或进入终态时，撤销其失败通知。"""
-        if not asset.get(target + '_attempts'):
+        """条目已同步或进入终态时，撤销它之前的失败通知。
+        按通知里有没有它判断，不看失败次数：文件消失或改动时失败次数会清零。"""
+        name = self._notice_name(target, asset)
+        if not self.notifier.unresolved(name):
             return
         row = self.repository.get(asset['id'])
         if row is None or row[target + '_state'] in ('synced',) + FINAL:
-            self.notifier.resolve(self._notice_name(target, asset))
+            self.notifier.resolve(name)
 
     @staticmethod
     def _notice_name(target, asset):
@@ -990,38 +1025,44 @@ class SyncEngine:
         self._finish_missing(asset)
 
     # ---- B：上传到 115 ----------------------------------------------------
-    def _listing(self, remote_dir, max_age=LISTING_TTL):
-        """返回 115 目录列表，复用不超过 max_age 秒的缓存；max_age=0 表示强制实时列出。"""
-        now = self.clock()
-        if now >= self.listing_cleanup_at:
-            for key, (created, _) in list(self.listings.items()):
-                if now - created >= LISTING_TTL:
-                    self.listings.pop(key, None)
-            for key, (_, written) in list(self.listing_writes.items()):
-                if now - written >= LISTING_TTL:  # 太久之前的写入已不可能落在正在进行的列目录期间
-                    self.listing_writes.pop(key, None)
-            self.listing_cleanup_at = now + LISTING_TTL
-        key = str(remote_dir)
-        cached = self.listings.get(key)
-        if cached and now - cached[0] < max_age:
-            return cached[1]
-        writes = self.listing_writes.get(key, (0,))[0]
+    def _listing(self, remote_dir, max_age=LISTING_TTL, name=None):
+        """返回 115 目录列表，复用不超过 max_age 秒的缓存；max_age=0 表示强制实时列出。
+        给出 name 时只关心这一个文件：缓存之后插件往目录里上传过别的文件，不影响复用。"""
+        now, key = self.clock(), str(remote_dir)
+        with self.listing_lock:
+            if now >= self.listing_cleanup_at:
+                self.listings = {k: hit for k, hit in self.listings.items() if now - hit[0] < LISTING_TTL}
+                # 太久之前的写入已不可能落在正在进行的列目录期间
+                self.listing_writes = {k: hit for k, hit in self.listing_writes.items() if now - hit[1] < LISTING_TTL}
+                self.listing_cleanup_at = now + LISTING_TTL
+            created, listing, written = self.listings.get(key, (0, None, ()))
+            if created and now - created < max_age and (not written or (name is not None and name not in written)):
+                return listing
+            before = self.listing_writes.get(key, ((),))[0]
         listing = self.remote.list_dir(remote_dir)
-        if writes == self.listing_writes.get(key, (0,))[0]:  # 列的同时另一个上传写了这个目录：这份列表可能已过时，只用这一次
-            self.listings[key] = (self.clock(), listing)
+        with self.listing_lock:
+            writes = self.listing_writes.get(key, ((),))[0]
+            during = writes[len(before):]  # 列的同时其他线程写过的文件：这份列表对它们可能已过时
+            if writes[:len(before)] == before and None not in during and (listing is not None or not during):
+                self.listings[key] = (self.clock(), listing, set(during))
         return listing
 
-    def _forget_listing(self, remote_dir, subtree=False):
-        """插件写过这个 115 目录后丢弃它的列表缓存；subtree=True 时连同它的父目录和所有子目录一起丢弃。"""
+    def _forget_listing(self, remote_dir, subtree=False, name=None):
+        """插件写过这个 115 目录后丢弃它的列表缓存；subtree=True 时连同它的父目录和所有子目录一起丢弃。
+        只上传了一个文件时给出 name：列表对其他文件仍然有效，只标记这一个。"""
         key = str(remote_dir)
-        stale = [key]
-        if subtree:
-            stale.append(str(PurePosixPath(key).parent))
-            # 先取快照再遍历：其他上传线程可能同时往缓存里加目录
-            stale += [other for other in list(self.listings) if other.startswith(key + '/')]
-        for other in stale:
-            self.listing_writes[other] = (self.listing_writes.get(other, (0,))[0] + 1, self.clock())
-            self.listings.pop(other, None)
+        with self.listing_lock:
+            stale = [key]
+            if subtree:
+                stale.append(str(PurePosixPath(key).parent))
+                stale += [other for other in self.listings if other.startswith(key + '/')]
+            for other in stale:
+                self.listing_writes[other] = (self.listing_writes.get(other, ((),))[0] + (name,), self.clock())
+                cached = self.listings.get(other)
+                if name is not None and cached and cached[1] is not None:  # 目录原先不存在的，上传后已经有了
+                    cached[2].add(name)
+                else:
+                    self.listings.pop(other, None)
 
     @staticmethod
     def _copies(listing, name):
@@ -1040,9 +1081,10 @@ class SyncEngine:
 
     @_activity
     def run_b(self):
-        """B 工作线程的一轮：上传、认领或删除一批到期的 115 文件；取满一批时返回 True。"""
+        """B 工作线程的一轮：上传、认领或删除一批到期的 115 文件；取满一批或中途让给删除时返回 True。"""
         if self.remote is None:
             return
+        yielded = False
         with self.runtime.b_lock:
             assets = self.repository.work('b', self.clock(), WORK_BATCH)
             if assets:
@@ -1051,12 +1093,12 @@ class SyncEngine:
             try:
                 rest = self._b_plan_batch(process_deleted_directories(self, ready))
                 self._delete_files([asset for asset in rest if asset['a_state'] == 'missing'])
-                self._b_concurrently([asset for asset in rest if asset['a_state'] != 'missing'
-                                      and asset['mapping'] in self.mapping_by_id])
+                yielded = self._b_concurrently([asset for asset in rest if asset['a_state'] != 'missing'
+                                                and asset['mapping'] in self.mapping_by_id])
             except Stopped:
                 pass  # 正在停止：剩余条目留到下次启动，不算失败
             self._flush_unchanged('b')
-            return len(assets) >= WORK_BATCH
+            return yielded or len(assets) >= WORK_BATCH
 
     def _b_task(self, asset):
         """处理一个 A 存在的 115 条目（上传、认领或确认），并在状态页标记为正在处理。"""
@@ -1064,54 +1106,112 @@ class SyncEngine:
             self._guard('b', asset, self._b_one, self.mapping_by_id[asset['mapping']], asset)
 
     def _b_concurrently(self, assets):
-        """用 upload_workers 个线程同时处理这一批 115 条目（所有文件一视同仁，谁先空闲谁取下一个），
-        全部完成后返回；插件停止时抛出 Stopped。所有线程共用同一个限速器与风控冷却，并发不增加每秒的115请求数。"""
-        todo, errors = collections.deque(assets), []
+        """用 upload_workers 个线程同时处理这一批 115 条目，全部完成后返回；插件停止时抛出 Stopped。
+        多路时大小文件分开取（见 UploadQueue）。所有线程共用同一个限速器与风控冷却，并发不增加每秒的115请求数。
+        一批大文件可能要传几个小时：期间到期的上传随时补入；有删除可以执行或快照要重建时，传完手上的大文件就结束这一批并返回 True，
+        剩余条目下一轮继续。"""
+        if not assets:
+            return False
+        workers, errors = self.config.upload_workers, []  # 哪怕开始时只有一个：期间到期的由空闲的路去传
+        queue = UploadQueue(assets, self._b_refill, lambda asset: workers > 1 and is_small(asset),
+                            lambda: self.index_waiting or self._deletion_ready(), self.clock)
 
-        def run():
-            """不断取下一个条目处理；插件停止或出错时清空队列，其他线程随之不再取新条目。"""
+        def run(small=False):
+            """不断取下一个条目处理；插件停止或出错时关闭队列，其他线程随之不再取新条目。"""
             while not self.stop_event.is_set():
+                asset = None
                 try:
-                    asset = todo.popleft()
-                except IndexError:
-                    return
-                try:
-                    self._b_task(asset)
+                    asset = queue.take(small)
+                    self._confirm_batch(upcoming=asset)
+                    if asset is not None:
+                        self._b_task(asset)
+                    elif not queue.wait():
+                        return
                 except BaseException as error:  # Stopped 或意外错误：交给本轮统一处理
                     errors.append(error)
-                    todo.clear()
+                    queue.close()
+                finally:
+                    if asset is not None:
+                        queue.finish(asset)
 
-        workers = min(self.config.upload_workers, len(assets))
         if workers <= 1:
             run()  # 只有一路时直接在当前线程逐个处理
         else:
-            threads = [threading.Thread(target=run, daemon=True, name='localmirror115-upload') for _ in range(workers)]
+            threads = [threading.Thread(target=run, args=(number == 0,), daemon=True, name='localmirror115-upload')
+                       for number in range(workers)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
+        if errors or self.stop_event.is_set():
+            self.unconfirmed, self.confirming = [], set()  # 标记已在数据库里，下一轮接着确认
+        else:
+            self._confirm_batch()
         unexpected = [error for error in errors if not isinstance(error, Stopped)]
         if unexpected:
             raise unexpected[0]
         if errors or self.stop_event.is_set():
             raise Stopped('stopped')
+        return queue.yielded
+
+    def _b_refill(self, held):
+        """当前到期、不在 held 里、也不在等确认的上传条目（A 已消失的由 _deletion_ready 触发下一轮处理）。"""
+        skip = held | self.confirming  # 先记下再查库：查库途中刚确认完的，查到的可能还是确认前的记录
+        assets = [asset for asset in self.repository.work('b', self.clock(), 2 * WORK_BATCH)
+                  if asset['id'] not in skip and asset['a_state'] == 'present'
+                  and asset['mapping'] in self.mapping_by_id]
+        return self._b_plan_batch(assets)
+
+    @staticmethod
+    def _work_dir(relative):
+        """文件属于哪部剧或电影：所在目录；所在的是季目录时取上一级。直接放在映射根下的文件返回 '.'。"""
+        folder = PurePosixPath(relative).parent
+        return str(folder.parent if SEASON_DIR.fullmatch(folder.name) else folder)
+
+    def _note_vanishing(self, key, relatives):
+        """记下刚有文件被删除的剧或电影，同一阵连续删除保留最初的开始时间；顺带清掉已经停下的。"""
+        now = self.clock()
+        current = {spot: span for spot, span in self.vanishing.items() if now - span[1] < DELETE_QUIET}
+        for folder in {self._work_dir(relative) for relative in relatives} - {'.'}:
+            current[(key, folder)] = (current.get((key, folder), (now,))[0], now)
+        self.vanishing = current  # 整体替换：上传线程随时在读
+
+    def _hold_upload(self, asset):
+        """同一部剧或电影正在被连续删除时，返回暂缓上传到什么时间，否则返回 None：
+        这个文件多半马上也会被删，现在上传是白传，还会在途中失去源文件。一阵删除最多暂缓 DELETE_QUIET_MAX 秒；
+        删除之后才放进来的文件（洗版替换、重新整理）不受影响。"""
+        start, last = self.vanishing.get((asset['mapping'], self._work_dir(asset['relative'])), (0, 0))
+        until = min(last + DELETE_QUIET, start + DELETE_QUIET_MAX)
+        return until if asset['updated_at'] <= last and until > self.clock() else None
+
+    def _quiet_until(self, key, since):
+        """映射里还有文件在陆续消失时，返回 since 时消失的文件要等到什么时间才删 115；不用等时返回 None。"""
+        now, last = self.clock(), self.last_absence.get(key)
+        if last is None:
+            return None
+        until = min(last + DELETE_QUIET, (since or now) + DELETE_QUIET_MAX)
+        return until if until > now else None
+
+    def _deletion_ready(self):
+        """是否有现在就能执行的 115 删除；被开关、删除延迟、根目录状态阻止或还在等本地删除停下的不算。"""
+        now = self.clock()
+        due = self.repository.deletions_due(now - self.config.delete_delay_hours * 3600, now)
+        return any(self._quiet_until(key, since) is None and self._root_blocker('b', self.mapping_by_id[key]) is None
+                   for key, since in due.items())
 
     def _await_quiet(self, assets):
         """本地还在连续删除时先不删115：映射最近 DELETE_QUIET 秒内仍有文件消失，就把消失的文件推迟到删除停下后。
         MP 删除整部剧时先逐集删文件、最后删空目录，等它停下再处理，整部剧只需按目录删除一次。
         单个文件最多等 DELETE_QUIET_MAX 秒。"""
-        now, waiting = self.clock(), []
+        waiting = []
         for asset in assets:
-            last = self.last_absence.get(asset['mapping'])
-            if asset['a_state'] != 'missing' or last is None or now - last >= DELETE_QUIET:
-                continue
-            cap = (asset['missing_since'] or now) + DELETE_QUIET_MAX
-            if now < cap:
-                waiting.append((asset, {'b_next': min(last + DELETE_QUIET, cap)}))
+            until = self._quiet_until(asset['mapping'], asset['missing_since']) if asset['a_state'] == 'missing' else None
+            if until:
+                waiting.append((asset, {'b_next': until}))
         quiet = {asset['mapping'] for asset, _ in waiting}
         for key in quiet - self.quieting:
             logger.info(fmt('115', '[%s] 等本地删除停下' % key,
-                            '停下 %d 秒后合并删除115上的对应文件' % DELETE_QUIET))
+                            '停下 %d 秒后合并删除115上的对应文件，同一部剧或电影的上传也等到那时' % DELETE_QUIET))
         self.quieting = (self.quieting | quiet) - {asset['mapping'] for asset in assets
                                                    if asset['a_state'] == 'missing' and asset['mapping'] not in quiet}
         if not waiting:
@@ -1191,30 +1291,37 @@ class SyncEngine:
     def _verify_pending(self, remote_dir, name, asset):
         """确认已上传但未确认的上传；已处理时返回 True。"""
         pending = asset['b_pending']
-        copies = self._copies(self._listing(remote_dir, max_age=FRESH), name)
-        size_ok = [c for c in copies if c['size'] == pending['fp']['size'] and c['fileid']]
-        window = self.config.verify_window_minutes * 60
-        if copies and len(size_ok) == len(copies):
-            # 替换步骤上传前已删除所有同名副本，所以大小正确的副本都是我们的上传（索引延迟或重试产生）。
+        if pending.get('recheck'):
+            return self._recheck(remote_dir, name, asset)
+        copies = self._copies(self._listing(remote_dir, max_age=FRESH, name=name), name)
+        size, lost = pending['fp']['size'], lost_sizes(asset)
+        size_ok = [c for c in copies if c['size'] == size and c['fileid']]
+        window, age = self.config.verify_window_minutes * 60, self.clock() - pending['at']
+        # 刚传完的那份（id 已知）还没列出，而大小相同的可能是旧版本没得到结果的上传：先等，不能拿旧内容顶替
+        doubtful = (pending.get('fileid') and size in lost and age < window
+                    and all(c['fileid'] != pending['fileid'] for c in copies))
+        if size_ok and not doubtful and all(c['fileid'] and c['size'] in lost | {size} for c in copies):
+            # 替换步骤上传前已删除所有同名副本，所以大小正确的副本、大小与没得到结果的上传相符的副本
+            # 都是我们的上传（索引延迟或重试产生），只留一份。
             keep = next((c for c in size_ok if c['fileid'] == pending.get('fileid')), None) or max(
                 size_ok, key=lambda c: (float(c['mtime'] or 0), str(c['fileid'])))
             extras = [c for c in copies if c['fileid'] != keep['fileid']]
             if extras:
-                logger.info(fmt('115', '清理重复副本', '%d 个重复，保留一个' % len(extras), subject=where(asset)))
-                if not (self.config.writes and self.config.upload_enabled):
-                    self._later('b', asset, 'planned', 'would_remove_%d_duplicate_uploads' % len(extras))
+                if not self._drop_extras(remote_dir, name, asset, extras):
                     return True
-                if len(self._delete_copies(remote_dir, name, extras)) < len(extras):
-                    raise RemoteUnknown('delete_extra_copy_failed')
-                self._forget_remote(asset)
-            if pending.get('uploads', 1) > 1 and self.clock() - pending['at'] < window:
+            if pending.get('uploads', 1) > 1 and age < window:
                 # 更早的上传可能仍会出现：再等一个窗口后再次确认。
                 self.repository.record('b', asset, b_state='verify', b_note='awaiting_late_copies',
                     b_next=pending['at'] + window, updated_at=self.clock())
                 return True
-            self._synced_b(asset, keep['fileid'], 'verified_duplicates_removed' if extras else 'verified')
+            if extras:
+                note = 'verified_duplicates_removed'
+            else:  # 之前没得到结果的上传可能更晚才出现：把大小记在备注里，刷新快照时发现同名副本再清理
+                note = lost_note(pending['at'], lost) if lost else 'verified'
+            self._synced_b(asset, keep['fileid'], note)
             return True
-        age = self.clock() - pending['at']
+        if unanswered(pending):
+            return False  # 上次上传没有得到结果，115 上也没有：直接重新上传，不必等索引
         if age < window:
             note = 'awaiting_remote_index' if not copies else 'awaiting_remote_index_%d_copies' % len(copies)
             wait = min(600.0, max(60.0, age / 2))  # 索引越久不出现，查得越稀
@@ -1234,6 +1341,31 @@ class SyncEngine:
         logger.warning(fmt('115', '重新上传',
                            '上传后 %g 分钟仍未在115确认' % self.config.verify_window_minutes, subject=where(asset)))
         return False
+
+    def _drop_extras(self, remote_dir, name, asset, extras):
+        """删除本插件多传的同名副本；试运行或上传关闭时只记为计划并返回 False。"""
+        logger.info(fmt('115', '清理重复副本', '%d 个重复，保留一个' % len(extras), subject=where(asset)))
+        if not (self.config.writes and self.config.upload_enabled):
+            self._later('b', asset, 'planned', 'would_remove_%d_duplicate_uploads' % len(extras))
+            return False
+        if len(self._delete_copies(remote_dir, name, extras)) < len(extras):
+            raise RemoteUnknown('delete_extra_copy_failed')
+        self._forget_remote(asset)
+        return True
+
+    def _recheck(self, remote_dir, name, asset):
+        """重新核对已同步过的文件：只清理能认定是本插件多传的副本，别人放的同名文件不动，也不因它们重新上传。
+        115 上已没有这个版本、也没有别人的同名文件时返回 False，按常规重新上传（剩下的旧版本随之清理）。"""
+        pending, copies = asset['b_pending'], self._copies(self._listing(remote_dir, max_age=0), name)
+        ours = [c for c in copies if c['fileid'] and (c['fileid'] == pending['fileid'] or claimed(asset, c))]
+        keep = next((c for c in ours if c['fileid'] == pending['fileid']), None) or next(
+            (c for c in ours if c['size'] == pending['fp']['size']), None)
+        if keep is None and len(ours) == len(copies):
+            return False
+        extras = [c for c in ours if c is not keep]
+        if not extras or self._drop_extras(remote_dir, name, asset, extras):
+            self._synced_b(asset, keep['fileid'] if keep else pending['fileid'], 'reconfirmed')
+        return True
 
     def _snapshot_decision(self, asset, snap):
         """依据 115 快照判断首次见到的文件：返回 ('adopt', item)、('plan', note)，或 (None, None) 表示需实时核对或上传。"""
@@ -1278,7 +1410,7 @@ class SyncEngine:
             stored = self.repository.record_many('b', [(asset, self._synced_fields(
                 asset, item['fileid'] if item else None, 'adopted' if item else 'adopted_by_tree'))
                 for asset, item in adopted])
-            for (asset, item), ok in zip(adopted, stored):
+            for (asset, _), ok in zip(adopted, stored):
                 if ok:
                     self._tally('b', asset, '115上已有相同文件，记为已同步')
                     self.notifier.count('adopted')
@@ -1290,6 +1422,10 @@ class SyncEngine:
         relative = PurePosixPath(asset['relative'])
         remote_dir, name = mapping.remote / relative.parent, relative.name  # 父目录为 . 时就是映射根
         pending = asset['b_pending']
+        hold = self._hold_upload(asset)
+        if hold:
+            self.repository.record('b', asset, b_next=hold)
+            return
         if not self._fresh(mapping, asset):
             return self._defer('b', asset)
         if pending and pending['fp'] == asset['a_fp'] and self._verify_pending(remote_dir, name, asset):
@@ -1300,7 +1436,7 @@ class SyncEngine:
         # 插件每次写这个目录（上传、删除）都会清掉它的列表缓存，所以缓存里的列表都取自插件最后一次写入之后：
         # 同一目录连续上传多集时，上一集确认上传用的列表直接给下一集用，每集省一次请求。
         # 快照核对发现 115 上被外部删除的文件除外：这是插件之外的变化，必须实时列出。
-        listing = self._listing(remote_dir, max_age=0 if asset.get('b_note') == 'missing_on_115' else FRESH)
+        listing = self._listing(remote_dir, max_age=0 if asset.get('b_note') == 'missing_on_115' else FRESH, name=name)
         copies = self._copies(listing, name)
         if asset['b_fileid'] and asset['b_fp'] is None and not pending:
             # 恢复或复查：按 id 重新确认已知副本，而不是重新上传。
@@ -1316,45 +1452,105 @@ class SyncEngine:
         if not (self.config.writes and self.config.upload_enabled):
             note = 'would_upload' if not copies else 'would_replace_%d_copies' % len(copies)
             return self._later('b', asset, 'planned', note)
-        if copies:
-            # 删除旧副本前先撤销 B 的持有记录：中断只会导致重传，不会丢副本。
-            if not self.repository.record('b', asset, b_fp=None, b_fileid=None):
+        # 上一个版本刚传完、列表里还没出现时文件又变了：它的 id 是知道的，一并删掉，免得稍后才冒出来
+        hidden = self._unlisted(pending, copies) if pending and pending['fp'] != asset['a_fp'] else []
+        olds = copies + hidden
+        if olds:
+            # 删除旧副本前先撤销 B 的持有记录：中断只会导致重传，不会丢副本；同时把旧副本记成“结果未知”，
+            # 没删成而源文件随后被删时，仍认得出它是本插件的。
+            # 只知道旧副本的 id、不知道它的内容时，指纹留空，不会与任何版本相等。
+            claim = pending or (upload_marker(asset['b_fp'] or {'size': None, 'mtime_ns': None}, self.clock(),
+                                              asset['b_fileid']) if asset['b_fp'] or asset['b_fileid'] else None)
+            if not self.repository.record('b', asset, b_fp=None, b_fileid=None, b_pending=claim):
                 return  # 期间 A 已变化
             self._forget_remote(asset)
-            logger.info(fmt('115', '删除旧副本', '内容有变化，先删 %d 个旧副本（进入回收站）' % len(copies), subject=where(asset)))
-            if len(self._delete_copies(remote_dir, name, copies)) < len(copies):
+            logger.info(fmt('115', '删除旧副本', '内容有变化，先删 %d 个旧副本（进入回收站）' % len(olds), subject=where(asset)))
+            deleted = self._delete_copies(remote_dir, name, olds)
+            if any(str(item['fileid']) not in deleted for item in copies):
                 raise RemoteUnknown('delete_old_copy_failed')
+            if hidden and str(hidden[0]['fileid']) not in deleted and self._await_index(asset):
+                return  # 列表里还没出现、按 id 也没删成：先留着这个 id，等 115 索引跟上再处理
             listing = self._listing(remote_dir, max_age=0)
             if self._copies(listing, name):
                 raise RemoteUnknown('old_copy_still_listed')
         folder = listing['folder'] if listing else self.remote.ensure_dir(remote_dir)
         if not self._fresh(mapping, asset):
             return self._defer('b', asset)
+        self._upload(mapping, asset, folder, remote_dir, name)
+
+    def _upload(self, mapping, asset, folder, remote_dir, name):
+        """把条目上传到 115 目录 folder（路径 remote_dir）。上传前后都先把标记写进数据库，
+        任何一步中断都不会丢掉已存到 115 上的副本；大文件随即确认，小文件攒一批再确认。"""
+        pending = asset['b_pending']
         previous = pending if pending and pending['fp'] == asset['a_fp'] else None
         uploads = (previous.get('uploads', 1) if previous else 0) + 1
         if uploads > 1 or asset['a_fp'].get('size', 0) >= BIG_UPLOAD:  # 大文件和重传先记一笔，便于看进度
             logger.info(fmt('115', '开始上传', size_text(asset['a_fp'].get('size')),
                             '第 %d 次上传' % uploads if uploads > 1 else '', subject=where(asset)))
-        began = self.clock()
-        result = self.remote.upload(folder, mapping.source / str(relative), name)
-        self._forget_listing(remote_dir)
+        # 先留下“正在上传”的标记再上传：没有得到结果（出错、插件被强制结束）而 115 其实已保存时，
+        # 重试据此认领而不是重复上传，源文件若被删除也据此找到并删掉这个副本。
+        # 重传时保留上一次上传的 id 与时间：它也可能更晚才出现。
+        lost = lost_sizes(asset) | ({pending['fp'].get('size')} if pending else set())  # 之前的上传可能还会冒出来的副本
+        began, result = self.clock(), None
+        if previous is None or unanswered(previous):
+            marker = upload_marker(asset['a_fp'], began, lost=lost)
+        else:
+            marker = dict(previous, lost=sorted((lost | {asset['a_fp'].get('size')}) - {None}))
+        if not self.repository.mark_pending(asset, dict(marker, sending=True)):
+            return  # 记录已不存在或映射已改：不上传
+        try:
+            result = self.remote.upload(folder, mapping.source / asset['relative'], name)
+        finally:
+            self._forget_listing(remote_dir, name=name)
+            if result is None:
+                # 上传的瞬间文件可能刚被改写：115 存下的也可能是现在这个大小
+                size = (self.fs.observe(mapping.source, asset['relative']).fingerprint or {}).get('size')
+                self.repository.mark_pending(asset, dict(marker, until=self.clock(),
+                                                         lost=sorted({*marker['lost'], size} - {None})))
         if result is None:
-            # 上传没有结果：下次重试会先实时列目录，115 若其实已保存，会被认领而不是重复上传。
             raise RemoteUnknown('upload_failed')
         # 在任何可能失败的操作之前先持久化已执行的上传，即使 A 期间已变化：
         # 副本无论如何都已存在于 B，不能被误认领，也不能成为孤儿。
-        marker = {'fp': asset['a_fp'], 'at': self.clock(), 'fileid': result.get('fileid'), 'uploads': uploads,
-                  'took': round(self.clock() - began, 1)}
-        self.repository.mark_pending(asset, marker)
+        if not result.get('fileid'):
+            lost.add(result.get('size'))  # 没有返回 id：实际上传的大小可能与记录的不同
+        self.repository.mark_pending(asset, upload_marker(asset['a_fp'], self.clock(), result.get('fileid'), uploads,
+                                                          lost, took=round(self.clock() - began, 1)))
         if not self._fresh(mapping, asset):
             # 上传期间 A 变了，副本可能不完整：保持未确认，由新版本的替换或删除路径清理。
             return
-        note = asset.get('b_note')  # 保留原因：115 缺失后的补传要单独计数
-        self.repository.record('b', asset, b_state='verify', b_attempts=0,
-                               b_note='uploaded_unconfirmed', updated_at=self.clock())
+        self.repository.record('b', asset, b_state='verify', b_attempts=0, b_note='uploaded_unconfirmed',
+                               updated_at=self.clock())
+        if is_small(asset):
+            with self.confirm_lock:
+                self.unconfirmed.append((self.clock(), asset))
+                self.confirming.add(asset['id'])
+        else:
+            self._confirm_uploaded(asset)
+
+    def _confirm_uploaded(self, asset):
+        """上传后列目录确认 115 上只有一份、大小正确。等待期间源文件又有变化的留给之后的处理。"""
         current = self.repository.get(asset['id'])
-        if current is None or not self._verify_pending(remote_dir, name, dict(current, b_note=note)):
+        if current is None or not current['b_pending'] or current['a_state'] != 'present' \
+                or current['a_fp'] != asset['a_fp']:
+            return
+        path = self.mapping_by_id[asset['mapping']].remote / asset['relative']
+        # 备注用上传前的：115 缺失后的补传要单独计数
+        if not self._verify_pending(path.parent, path.name, dict(current, b_note=asset['b_note'])):
             raise RemoteUnknown('upload_not_listed')
+
+    def _confirm_batch(self, upcoming=None):
+        """把攒下的小文件一起确认：同一目录只需列一次。给出 upcoming（接下来要传的条目）时，
+        没攒够、没等够、接下来也不是大文件就先不确认。"""
+        with self.confirm_lock:
+            batch = self.unconfirmed
+            if upcoming is not None and not (batch and (
+                    len(batch) >= CONFIRM_BATCH or self.clock() - batch[0][0] >= CONFIRM_WAIT
+                    or not is_small(upcoming))):
+                return
+            self.unconfirmed = []
+        for _, asset in batch:
+            self._guard('b', asset, self._confirm_uploaded, asset)
+            self.confirming.discard(asset['id'])
 
     def _delete_files(self, assets):
         """处理一批 A 已消失的条目：逐个核对并找出要删的 115 副本，合并为一次批量删除，再整批记录结果。"""
@@ -1389,8 +1585,9 @@ class SyncEngine:
                 deleted = set()
         relisted = {}
         for asset, plan in plans:
-            if self._guard('b', asset, self._deleted, asset, plan, deleted, relisted):
-                finished.append((asset, 'deleted_to_recycle_bin'))
+            note = self._guard('b', asset, self._deleted, asset, plan, deleted, relisted)
+            if note:
+                finished.append((asset, note))
         self._record_deleted(finished)
 
     def _delete_targets(self, mapping, asset, root=False):
@@ -1398,7 +1595,6 @@ class SyncEngine:
         返回 (远端目录, 文件名, 副本列表)；115 上已没有时返回 'already_gone'；暂不删除等已记录时返回 None。"""
         relative = PurePosixPath(asset['relative'])
         remote_dir, name = mapping.remote / relative.parent, relative.name  # 父目录为 . 时就是映射根
-        pending = asset['b_pending']
         if b_unseen(asset):
             self.repository.record('b', asset, b_state='absent', b_note='never_uploaded', updated_at=self.clock())
             return self._finish_missing(asset)
@@ -1409,21 +1605,37 @@ class SyncEngine:
             return self._defer('b', asset)
         ids = owned_ids(asset)
         copies = self._copies(self._listing(remote_dir, max_age=FRESH), name)
-        targets = [c for c in copies if c['fileid'] in ids]
-        if pending and not pending.get('fileid'):
-            # 没有 id 的未确认上传：同名且大小与上传时相同的副本是我们的。
-            targets += [c for c in copies if c['size'] == pending['fp']['size'] and c not in targets]
-        if tree_adopted(asset):
-            # 从目录树认领（不知道 id）：只有同名且同大小的才算我们的。
-            targets += [c for c in copies if c['size'] == asset['b_fp']['size'] and c not in targets]
+        targets = [c for c in copies if c['fileid'] in ids or claimed(asset, c)]
+        targets += self._unlisted(asset['b_pending'], copies)
         if not targets:
-            logger.info(fmt('115', '无需删除', '115上已不存在', subject=where(asset)))
+            if self._await_index(asset):
+                return None
+            logger.info(fmt('115', '无需删除', '115上的同名文件不是本插件上传的，保留不动' if copies else '115上已不存在',
+                            subject=where(asset)))
             return 'already_gone'
         self._forget_remote(asset)
         return remote_dir, name, targets
 
+    @staticmethod
+    def _unlisted(pending, copies):
+        """待确认上传已知 id、但还没出现在目录列表里的副本（115 索引延迟）：可以直接按 id 删除。"""
+        fileid = (pending or {}).get('fileid')
+        return [{'fileid': fileid, 'hidden': True}] if fileid and all(str(c['fileid']) != str(fileid) for c in copies) else []
+
+    def _late_upload(self, asset):
+        """刚发出的上传在 115 列表里还没出现时，返回再次确认的时间；没有这样的上传或已等够时返回 None。"""
+        at = (asset['b_pending'] or {}).get('at')
+        return at + LATE_COPY if at is not None and at <= self.clock() < at + LATE_COPY else None
+
+    def _await_index(self, asset):
+        """刚发出的上传可能只是还没出现在 115 列表里时，推迟到那时再处理并返回 True。"""
+        late = self._late_upload(asset)
+        if late:
+            self.repository.record('b', asset, b_next=late)
+        return bool(late)
+
     def _deleted(self, asset, plan, deleted, relisted):
-        """确认一个条目的删除结果，成功返回 True（由调用方整批记录）。有副本没删成功时实时列出目录
+        """确认一个条目的删除结果，返回要记录的备注（由调用方整批记录），还要再确认时返回 None。有副本没删成功时实时列出目录
         （同一目录只列一次）确认：115 上仍在则记为失败，已不在（例如被其他程序先删了）按已删除收尾。"""
         remote_dir, name, targets = plan
         key = str(remote_dir)
@@ -1433,11 +1645,19 @@ class SyncEngine:
                 relisted[key] = {str(c['fileid']) for c in self._copies(self._listing(remote_dir, max_age=0), None)}
             if any(str(item['fileid']) in relisted[key] for item in failed):
                 raise RemoteUnknown('delete_failed')
+            if self._await_index(asset):
+                return None  # 按 id 没删成、列表里也还没有：等 115 索引跟上再确认
+            if any(item.get('hidden') for item in failed):
+                # 始终没出现在列表里的，分不清是已不在还是请求失败：再试几次，仍不行就留给快照核对（见 _leftover）
+                if asset['b_attempts'] + 1 < MAX_HIDDEN_DELETES:
+                    raise RemoteUnknown('delete_failed')
+                logger.info(fmt('115', '无需删除', '115上一直没有出现', subject=where(asset)))
+                return 'already_gone'
         self._forget_listing(remote_dir)
         logger.info(fmt('115', '已删除', '进入回收站',
                         '含 %d 个同名副本' % len(targets) if len(targets) > 1 else '', subject=where(asset)))
         self.notifier.count('deleted_b')
-        return True
+        return 'deleted_to_recycle_bin'
 
     def _delete_copies(self, remote_dir, name, copies):
         """删除同一文件在 115 上的若干副本（合并为一次请求），返回已删除的 fileid 集合。"""
@@ -1445,13 +1665,25 @@ class SyncEngine:
         self._forget_listing(remote_dir)
         return deleted
 
+    def _leftover(self, asset, note):
+        """源文件已删除、115 上仍可能冒出来的副本（没得到结果的上传，或始终没出现在列表里的上传）的标记，
+        留到刷新快照时核对；没有或已跟踪够久时返回 None。"""
+        pending, now = asset['b_pending'], self.clock()
+        if not pending or (pending.get('left') and pending['at'] < now - LEFTOVER_KEEP):
+            return None
+        sizes = lost_sizes(asset) | ({pending['fp'].get('size')} if note == 'already_gone' else set())
+        until = now if pending.get('sending') else pending.get('until', pending['at'])
+        marker = upload_marker(pending['fp'], pending['at'] if pending.get('left') else now, lost=sizes,
+                               until=until, left=True)
+        return marker if marker['lost'] else None
+
     def _record_deleted(self, finished):
         """把 [(条目, 备注)] 的 B 整批记为已删除，清理已收尾的缺失条目并撤销其失败通知。"""
         if not finished:
             return
         stored = self.repository.record_many('b', [(asset, {
-            'b_state': 'deleted', 'b_fp': None, 'b_fileid': None, 'b_pending': None, 'b_note': note,
-            'updated_at': self.clock()}) for asset, note in finished])
+            'b_state': 'deleted', 'b_fp': None, 'b_fileid': None, 'b_pending': self._leftover(asset, note),
+            'b_note': note, 'updated_at': self.clock()}) for asset, note in finished])
         done = [asset for (asset, _), ok in zip(finished, stored) if ok]
         self.repository.drop_finished(done)
         for asset in done:
@@ -1476,7 +1708,9 @@ class SyncEngine:
             if self.stop_event.is_set():
                 break
             if force or self.index.stale(m):
+                self.index_waiting = True  # 正在进行的上传批次见到后不再补入新条目，尽快让出锁
                 with self.runtime.b_lock:
+                    self.index_waiting = False
                     self._index_mapping(m)
         self.b_wake.set()
 
@@ -1526,8 +1760,17 @@ class SyncEngine:
                                 '已安排重新上传' if self.config.writes else '试运行不处理', subject='%d 个文件' % len(gone)))
             elif synced:
                 logger.info(fmt('快照', '[%s] 核对完成，115上都在' % mapping.key, subject='%d 个已同步文件' % len(synced)))
-            if gone and self.config.writes:
-                self.repository.mark_missing_on_remote(gone, self.clock())
+            if self.config.writes:
+                if gone:
+                    self.repository.mark_missing_on_remote(gone, self.clock())
+                late = self.repository.sweep_leftovers(mapping.key, snap.has, snap.started_at - LEFTOVER_KEEP, self.clock())
+                if self.config.upload_enabled:
+                    late += self.repository.recheck_lost(
+                        mapping.key, lambda relative: (snap.get(relative) or {}).get('duplicates', 1) > 1,
+                        snap.started_at - LEFTOVER_KEEP, self.clock())
+                if late:
+                    logger.info(fmt('快照', '[%s] 发现迟到的上传副本' % mapping.key, '实时核对后清理多余的',
+                                    subject='%d 个文件' % late))
             result = {'state': 'ok', 'missing': len(gone), 'synced': len(synced), 'at': self.clock(),
                       'applied': bool(gone and self.config.writes)}
         self.remote_audit = dict(self.remote_audit, **{mapping.key: result})  # 整体替换，读取方看到的始终是完整结果

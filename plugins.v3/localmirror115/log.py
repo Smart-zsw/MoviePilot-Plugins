@@ -3,8 +3,8 @@ import re
 
 from app.sdk.logging import logger
 
-__all__ = ['logger', 'NOTE_LABELS', 'TARGET_LABEL', 'TARGET_PLACE', 'MODE_LABEL', 'where', 'size_text', 'note_label',
-           'error_detail', 'duration_text', 'took_text', 'mappings_text', 'fmt']
+__all__ = ['logger', 'LOST_NOTE', 'NOTE_LABELS', 'TARGET_LABEL', 'TARGET_PLACE', 'MODE_LABEL', 'where', 'size_text',
+           'note_label', 'error_detail', 'duration_text', 'took_text', 'mappings_text', 'fmt']
 
 TARGET_LABEL = {'b': '115', 'c': 'STRM'}      # 日志前缀
 TARGET_PLACE = {'b': '115', 'c': 'STRM目录'}  # 通知中的目标名称
@@ -69,6 +69,8 @@ def error_detail(error):
     return '%s：%s' % (type(error).__name__, text) if text else type(error).__name__
 
 
+# 已同步，但之前有上传没得到结果：后面接最后一次上传的时间与那些副本可能的大小（_ 分隔）。以 verified 开头，与其他确认上传一样计为“已上传”
+LOST_NOTE = 'verified_after_lost_'
 NOTE_LABELS = {
     'would_copy': '将从本地复制', 'would_replace': '内容不同，将覆盖', 'would_adopt_identical': '内容一致，无需复制',
     'would_upload': '115缺少，将上传', 'would_adopt_existing': '115已有，无需上传',
@@ -95,7 +97,7 @@ NOTE_LABELS = {
     'old_copy_still_listed': '旧副本仍未消失', 'upload_not_listed': '上传后未在115中出现',
     'remote_not_directory': '115上同名路径不是目录',
     # 115 访问
-    'folder_query_failed': '查询115目录失败', 'folder_query_unconfirmed': '115目录查询无应答',
+    'folder_query_failed': '查询115目录失败',
     'folder_list_unavailable': '115目录列表无应答', 'batch_delete_client_failed': '批量删除通道不可用（检查Cookie）',
     'batch_delete_failed': '批量删除请求失败', 'tree_export_needs_cookie': '目录树导出需要115 Cookie',
     'tree_export_client_failed': '目录树导出不可用（检查Cookie）', 'tree_export_start_failed': '目录树导出启动失败',
@@ -130,6 +132,8 @@ def note_label(note):
         return '将清理重复副本'
     if note.startswith('would_replace_') and note.endswith('_copies'):
         return '内容不同，将替换'
+    if note.startswith(LOST_NOTE):
+        return NOTE_LABELS['verified']
     number = re.search(r'\d+', note)
     if note.startswith('awaiting_remote_index_') and number:
         return '已上传，等待115索引（目前有 %s 个同名副本）' % number.group()

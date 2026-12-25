@@ -232,8 +232,14 @@ class Host115(Remote):
         self.folder_lock = threading.Lock()  # 同一目录不能被两个上传同时创建（115 会出现同名目录）
         self.created = {}  # 本插件最近建好的目录 -> (目录条目, 时间)：115 索引生效前按路径查不到，也不再重复创建
 
-    def _call(self, method, *args, **kwargs):
-        """经限速器调用宿主存储链的方法，并把结果反馈给限速器。"""
+    def _call(self, method, *args, local_file=None, **kwargs):
+        """经限速器调用宿主存储链的方法，并把结果反馈给限速器。
+        local_file 为正在上传的本地文件：上传途中它被删除也会失败，这不是115的问题，不计入冷却。"""
+        def failed():
+            """计一次115请求失败。"""
+            if local_file is None or local_file.exists():
+                self.limiter.failure()
+
         self.limiter.acquire(self.stop)
         try:
             result = method(*args, **kwargs)
@@ -242,10 +248,10 @@ class Host115(Remote):
             self.limiter.failure()
             raise RemoteUnknown('remote_call_failed') from error
         except Exception:
-            self.limiter.failure()
+            failed()
             raise
         if result is None or result is False:
-            self.limiter.failure()  # 无应答或明确失败都计入冷却
+            failed()  # 无应答或明确失败都计入冷却
         else:
             self.limiter.success()
         return result
@@ -389,7 +395,8 @@ class Host115(Remote):
 
     def upload(self, folder, local_path, name):
         """上传本地文件到远端目录，返回条目或 None；结果须经目录列表确认后才可信。"""
-        item = self._call(self.chain.upload_file, fileitem=folder, path=Path(local_path), new_name=name)
+        path = Path(local_path)
+        item = self._call(self.chain.upload_file, local_file=path, fileitem=folder, path=path, new_name=name)
         return entry(item) if item is not None else None
 
     def delete(self, path, fileid):

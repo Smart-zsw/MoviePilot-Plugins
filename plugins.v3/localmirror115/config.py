@@ -85,7 +85,7 @@ class Config:
     excludes: tuple = DEFAULT_EXCLUDES + SYSTEM_EXCLUDES
     follow_symlinks: bool = False      # 跟随指向文件的软链接（默认只镜像真实文件）
     verify_window_minutes: float = 30.0
-    upload_workers: int = 2             # 同时上传到115的文件数（1～MAX_UPLOAD_WORKERS），所有文件一视同仁
+    upload_workers: int = 2             # 同时上传到115的文件数（1～MAX_UPLOAD_WORKERS）
     poll_seconds: float = 10.0
     compare_mode: str = 'tree'           # tree：导出目录树（cookie）；detail：逐目录 Open API 列表
     p115_cookie: str = field(default='', repr=False)  # 不进入 repr，避免泄露到日志

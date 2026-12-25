@@ -264,8 +264,11 @@ class FakeRemote(Remote):
         self.hidden = []
 
     def delete(self, path, fileid):
-        """按 fileid 删除文件，返回是否确有删除。"""
+        """按 fileid 删除文件（列表里还没出现的也能删），返回是否确有删除。"""
         self.calls.append(('delete', str(path), fileid))
+        hidden, self.hidden = self.hidden, [(path, item) for path, item in self.hidden if item['fileid'] != fileid]
+        if len(self.hidden) < len(hidden):
+            return True
         folder = self.dirs.get(str(PurePosixPath(path).parent))
         if not folder:
             return False
@@ -298,6 +301,7 @@ class DirectoryRemote(FakeRemote):
         for name in list(self.dirs):
             if name == key or name.startswith(key + '/'):
                 del self.dirs[name]
+        self.hidden = [(path, item) for path, item in self.hidden if path in self.dirs]
         return True
 
 
@@ -350,7 +354,7 @@ def index_first(engine):
     def run_b():
         """先建立快照索引，再执行原来的 115 处理。"""
         engine.index_once()
-        original()
+        return original()
     engine.run_b = run_b
     return engine
 
@@ -388,6 +392,12 @@ class Harness:
         if mtime is not None:
             os.utime(path, (mtime, mtime))
         return path
+
+    def rescan(self, relative):
+        """重新扫描一个目录并让发现的变化稳定下来（不经过全量扫描）。"""
+        self.engine.scan_subtree(self.config.mappings[0], relative)
+        self.clock.advance(2)
+        self.engine.tick()
 
     def settle(self, scans=1):
         """执行若干轮扫描并推进时钟，使变更度过稳定期。"""

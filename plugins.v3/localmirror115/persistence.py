@@ -16,12 +16,14 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.sdk.database import plugin_declarative_base
 
 from .adapters import Stopped
+from .log import LOST_NOTE
 
 Base = plugin_declarative_base()
 
 FINAL = ('deleted', 'absent', 'kept')
 DONE = ('synced',) + FINAL
 PARKED = 1e12  # 无事可做的行的 b_next/c_next：不进入工作队列的索引范围
+CLAIM_SLACK = 120  # 按大小认领副本时，115 上传时间允许比已知的最后上传时间晚这么多秒（时钟误差）
 STUCK_ATTEMPTS = 3  # 重试中的文件失败达到该次数后，不再阻塞本轮汇总
 
 
@@ -49,7 +51,7 @@ class Asset(Base):
     b_rev: Mapped[Optional[str]] = mapped_column(String(64))
     b_fp: Mapped[Optional[str]] = mapped_column(Text)                 # B 持有的 A 指纹
     b_fileid: Mapped[Optional[str]] = mapped_column(String(64))
-    b_pending: Mapped[Optional[str]] = mapped_column(Text)            # 已上传未确认：{"fp", "at", "fileid", "uploads", "took"}
+    b_pending: Mapped[Optional[str]] = mapped_column(Text)            # 已发出、未确认的上传，见 upload_marker
     b_state: Mapped[str] = mapped_column(String(24), default='')
     b_attempts: Mapped[int] = mapped_column(Integer, default=0)
     b_next: Mapped[float] = mapped_column(Float, default=0)
@@ -63,6 +65,11 @@ class Asset(Base):
     c_next: Mapped[float] = mapped_column(Float, default=0)
     c_note: Mapped[str] = mapped_column(Text, default='')
     updated_at: Mapped[float] = mapped_column(Float)
+
+
+# A 已消失、B 与 C 都已收尾的行（video 行没有 C）
+FINISHED = and_(Asset.a_state == 'missing', Asset.b_state.in_(FINAL),
+                or_(Asset.kind == 'video', Asset.c_state.in_(FINAL)))
 
 
 class Pending(Base):
@@ -113,9 +120,69 @@ def b_unseen(row):
     return row['b_fp'] is None and not row['b_pending'] and not row['b_fileid']
 
 
-def tree_adopted(row):
-    """按目录树认领的行：已同步但不知道 115 文件 id（也没有待确认上传），只能按名称和大小认副本。"""
-    return bool(row['b_fp']) and not row['b_fileid'] and not row['b_pending']
+def upload_marker(fp, at, fileid=None, uploads=0, lost=(), **extra):
+    """构造 b_pending：fp 为上传时的 A 指纹，uploads 为得到结果的上传次数（0 表示已发出、没有结果，见 unanswered），
+    lost 为没得到结果的上传可能存在 115 上的副本大小。extra 可带：
+    sending 正在上传；until 最后一次上传结束的时间（默认就是 at）；recheck 已同步过、只需重新核对；
+    left 源文件已删除、只等着核对有没有迟到的副本。"""
+    return dict(extra, fp=fp, at=at, fileid=fileid, uploads=uploads, lost=sorted(set(lost) - {None}))
+
+
+def unanswered(pending):
+    """待确认上传只是“已发出、没有得到结果”的标记（uploads 为 0）：115 可能存下了，也可能没有。"""
+    return bool(pending) and pending.get('uploads') == 0
+
+
+def lost_note(at, sizes):
+    """已同步后仍要记得的 lost 大小与最后一次上传的时间写成备注，由 _noted 读回。"""
+    return LOST_NOTE + '_'.join(map(str, [int(at), *sorted(sizes)]))
+
+
+def _noted(note):
+    """读回 lost_note 写的备注：(最后一次上传的时间, 大小集合)；不是这种备注时返回 (None, 空集合)。"""
+    if not (note or '').startswith(LOST_NOTE):
+        return None, set()
+    at, *sizes = map(int, note[len(LOST_NOTE):].split('_'))
+    return at, set(sizes)
+
+
+def lost_sizes(row):
+    """没得到结果的上传可能存在 115 上的副本大小：待确认上传记在标记里，已同步的行记在备注里。"""
+    if row.get('b_pending'):
+        return set(row['b_pending'].get('lost') or ())
+    return _noted(row.get('b_note'))[1]
+
+
+def claim_sizes(row):
+    """不知道 115 文件 id 的副本按哪些大小认领：同名且大小在其中的才是本插件的（上传前已清掉同名副本）。
+    包括没得到结果的上传、没有返回 id 的上传、按目录树认领的已同步版本。"""
+    sizes, pending = lost_sizes(row), row['b_pending']
+    if pending and not pending.get('fileid'):
+        sizes.add(pending['fp'].get('size'))
+    elif not pending and row['b_fp'] and not row['b_fileid']:
+        sizes.add(row['b_fp'].get('size'))
+    return sizes - {None}
+
+
+def claimed(row, item):
+    """115 上的同名副本 item 不知道 id 时能否认定是本插件的：大小在 claim_sizes 中，且不晚于插件最后一次上传——
+    之后才出现的是别人放的。正在上传时（包括上传中被强制结束）结束时间未知，按目录树认领的也没有记录，只看大小。"""
+    if item.get('size') not in claim_sizes(row):
+        return False
+    pending = row['b_pending']
+    if pending:
+        until = None if pending.get('sending') else pending.get('until', pending['at'])
+    else:
+        until = _noted(row['b_note'])[0]
+    return until is None or item.get('mtime') is None or float(item['mtime']) <= until + CLAIM_SLACK
+
+
+def _keep_lost(row):
+    """已同步的行将要改变（源文件被改动或删除）时，把备注里的 lost 移到待确认标记里：备注之后会被别的内容覆盖。"""
+    at, lost = _noted(row.b_note)
+    if lost and row.b_pending is None and row.b_fp:
+        row.b_pending = encode(upload_marker(decode(row.b_fp), at, row.b_fileid, uploads=1, lost=lost, recheck=True))
+        row.b_fp = None
 
 
 def owned_ids(row):
@@ -317,11 +384,15 @@ class Repository:
                 self._align_revisions(row, key)
                 if row.a_state == 'missing':
                     # missing 期间恢复：删除可能已执行，两个目标都不可信；保留 id 与归属以便重新确认而非重传
+                    leftover = row.b_pending  # 可能是删除时留下的标记（见 sweep_leftovers）：重新上传时仍要记得
                     for target in ('b', 'c'):
                         if getattr(row, target + '_state') in FINAL:
                             _reset_target(row, target)
+                    row.b_pending = leftover
                     row.b_fp = row.c_fp = None
                     row.b_state = row.c_state = ''
+                if row.a_fp != fp:
+                    _keep_lost(row)
                 changed = row.a_fp != fp or row.a_state != 'present' or row.kind != kind
                 row.kind = kind  # 视频后缀设置变化时重新分类
                 if changed:
@@ -337,6 +408,7 @@ class Repository:
         elif status == 'missing_candidate' and row is not None:
             self._align_revisions(row, key)
             if row.a_state != 'missing':
+                _keep_lost(row)
                 row.a_state, row.missing_since = 'missing', now
                 row.b_attempts = row.c_attempts = 0
                 change = 'removed'
@@ -442,7 +514,7 @@ class Repository:
                 s.execute(delete(Pending).where(Pending.mapping == mapping, Pending.relative.in_(chunk)))
 
     def mark_pending(self, asset, marker):
-        """记录已执行但未确认的上传；A 期间变化也照样记录，因为副本已存在于 B。"""
+        """记录已发出但未确认的上传；A 期间变化也照样记录，因为副本可能已存在于 B。"""
         with self.transaction() as s:
             row = s.get(Asset, asset['id'])
             if row is None or row.revision != asset['revision'] or row.b_rev != asset['b_rev']:
@@ -467,10 +539,32 @@ class Repository:
         保留 b_fileid，快照误报时可按 id 重新确认而不必删除重传。"""
         with self.transaction() as s:
             for chunk in range(0, len(ids), 500):
-                s.execute(update(Asset).where(Asset.id.in_(ids[chunk:chunk + 500]), Asset.a_state == 'present',
-                                              Asset.b_pending.is_(None))
-                          .values(b_fp=None, b_state='', b_note='missing_on_115',
-                                  b_next=0, b_attempts=0, updated_at=now))
+                scope = and_(Asset.id.in_(ids[chunk:chunk + 500]), Asset.a_state == 'present',
+                             Asset.b_pending.is_(None))
+                for row in s.scalars(select(Asset).where(
+                        scope, Asset.b_note.startswith(LOST_NOTE, autoescape=True))).all():
+                    _keep_lost(row)
+                    row.b_state, row.b_note, row.b_next, row.b_attempts, row.updated_at = '', 'missing_on_115', 0, 0, now
+                s.flush()  # 上面的行已有待确认标记，不在下面的范围内
+                s.execute(update(Asset).where(scope).values(
+                    b_fp=None, b_state='', b_note='missing_on_115', b_next=0, b_attempts=0, updated_at=now))
+
+    def recheck_lost(self, mapping, duplicated, before, now):
+        """处理已同步、但曾有上传没得到结果的行：现在 115 上又有同名副本（duplicated(relative) 为真）的，
+        改为由 115 线程实时核对，清理其中属于本插件的；早于 before 上传、快照里仍只有一份的不再跟踪。返回需核对的行数。"""
+        found = 0
+        with self.transaction() as s:
+            for row in s.scalars(select(Asset).where(
+                Asset.mapping == mapping, Asset.revision == self.revision[mapping],
+                Asset.b_rev == self.revision_b[mapping], Asset.a_state == 'present', Asset.b_fp == Asset.a_fp,
+                Asset.b_pending.is_(None), Asset.b_note.startswith(LOST_NOTE, autoescape=True))):
+                if duplicated(row.relative):
+                    _keep_lost(row)
+                    row.b_state, row.b_next, row.updated_at = 'verify', 0, now
+                    found += 1
+                elif _noted(row.b_note)[0] < before:
+                    row.b_note = 'verified'
+        return found
 
     def wake_planned(self, mapping=None, waiting_only=False):
         """立即重新评估 planned 行（配置变更或某映射快照重建后），不等每日复查。
@@ -601,13 +695,22 @@ class Repository:
         return conditions
 
     def work(self, target, now, limit=100):
-        """返回已到期且目标需要处理（副本与 A 不一致或 A 已消失）的资产。"""
+        """返回已到期且目标需要处理（副本与 A 不一致或 A 已消失）的资产；
+        115 先取 A 已消失的：待上传的可能远超一批，删除不能排在它们后面。"""
         conditions = self._needs_work(target, self.queued)
         nxt = getattr(Asset, target + '_next')
+        order = ([Asset.a_state != 'missing'] if target == 'b' else []) + [nxt, Asset.id]
         with self.transaction() as s:
             query = select(Asset).where(*conditions, nxt <= now)
-            rows = s.scalars(query.order_by(nxt, Asset.id).limit(limit)).all()
+            rows = s.scalars(query.order_by(*order).limit(limit)).all()
             return [as_dict(r) for r in rows]
+
+    def deletions_due(self, before, now):
+        """各映射到期待删的 115 条目中最早的消失时间 {映射: 时间}；只算在 before 之前消失的。"""
+        with self.reading() as s:
+            return dict(s.execute(select(Asset.mapping, func.min(Asset.missing_since)).where(
+                *self._needs_work('b', self.queued), Asset.a_state == 'missing', Asset.b_next <= now,
+                Asset.missing_since <= before).group_by(Asset.mapping)).all())
 
     def remaining(self, now):
         """返回 {'b'|'c': (待处理数, 已到期数)}。"""
@@ -730,7 +833,7 @@ class Repository:
         return True
 
     def drop_finished(self, assets):
-        """删除 B/C 均已到终态的已消失路径记录（video 行没有 C）。"""
+        """删除 B/C 均已到终态的已消失路径记录（video 行没有 C）；115 上可能还会冒出副本的除外（见 sweep_leftovers）。"""
         by_revision = {}
         for asset in assets:
             by_revision.setdefault(asset['revision'], []).append(asset['id'])
@@ -739,22 +842,42 @@ class Repository:
                 for start in range(0, len(ids), 500):
                     s.execute(delete(Asset).where(
                         Asset.id.in_(ids[start:start + 500]), Asset.revision == revision,
-                        Asset.a_state == 'missing', Asset.b_state.in_(FINAL),
-                        or_(Asset.kind == 'video', Asset.c_state.in_(FINAL))))
+                        FINISHED, Asset.b_pending.is_(None)))
+
+    def sweep_leftovers(self, mapping, listed, before, now):
+        """处理已删除、但 115 上可能还会冒出副本的行（上传没得到结果或没出现在列表里，删除时留有标记）：
+        快照里又有了（listed(relative) 为真）的重新排队删除；标记早于 before 而快照里仍没有的不再跟踪。返回重新排队的行数。"""
+        found, done = 0, []
+        with self.transaction() as s:
+            for row in s.scalars(select(Asset).where(
+                    Asset.mapping == mapping, Asset.revision == self.revision[mapping], Asset.a_state == 'missing',
+                    Asset.b_state.in_(FINAL), Asset.b_pending.is_not(None))):
+                if listed(row.relative):
+                    row.b_state, row.b_next, row.updated_at = '', 0, now
+                    found += 1
+                elif decode(row.b_pending)['at'] < before:
+                    row.b_pending = None
+                    done.append({'id': row.id, 'revision': row.revision})
+        self.drop_finished(done)
+        return found
 
     # ---- 状态 --------------------------------------------------------------
+    def _visible(self):
+        """状态页统计的行：当前 revision，不含已删除完、只等快照核对有没有迟到副本的行（见 sweep_leftovers）。"""
+        return and_(self.active(Asset), not_(and_(FINISHED, Asset.b_pending.is_not(None))))
+
     def counts(self):
         """状态统计：B/C 各状态计数及总数、missing、等待稳定数，以及因本地状态无法确认而暂缓的数量。"""
         with self.reading() as s:
             out = {}
             for target, col in (('b', Asset.b_state), ('c', Asset.c_state)):
-                query = select(col, func.count()).where(self.active(Asset))
+                query = select(col, func.count()).where(self._visible())
                 if target == 'c':
                     query = query.where(Asset.kind == 'meta')
                 out[target] = {(k or 'todo'): n for k, n in s.execute(query.group_by(col)).all()}
             out['total'], out['missing'] = s.execute(select(
                 func.count(), func.count(case((Asset.a_state == 'missing', 1))))
-                .select_from(Asset).where(self.active(Asset))).one()
+                .select_from(Asset).where(self._visible())).one()
             postponed = Pending.origin == 'postponed'
             out['pending'], out['postponed'] = s.execute(select(
                 func.count(case((~postponed, 1))), func.count(case((postponed, 1))))
@@ -777,7 +900,7 @@ class Repository:
         problem_b = ('error', 'conflict', 'verify', 'delete_planned', 'kept')
         problem_c = ('error', 'conflict', 'delete_planned', 'kept')
         with self.reading() as s:
-            rows = s.scalars(select(Asset).where(self.active(Asset), or_(
+            rows = s.scalars(select(Asset).where(self._visible(), or_(
                 Asset.b_state.in_(problem_b), Asset.c_state.in_(problem_c),
                 Asset.a_state == 'missing')).order_by(Asset.updated_at.desc()).limit(limit)).all()
             return [as_dict(r) for r in rows]

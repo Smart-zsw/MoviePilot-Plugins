@@ -127,8 +127,13 @@ class Notifier:
             s['idle_since'] = None
             s['generation'] += 1
 
+    def unresolved(self, name):
+        """该失败项是否还可能出现在汇总里（正在发送的批次也算：发送失败会回填）。"""
+        with self.lock:
+            return self.state['sending'] or name in self.state['items'].get('failed', {})
+
     def resolve(self, name):
-        """移除已重试成功的失败项。"""
+        """移除已重试成功或已不需要处理的失败项。"""
         with self.lock:
             failures = self.state['items'].get('failed', {})
             if self.state['sending']:
